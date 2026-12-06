@@ -1,0 +1,17 @@
+# キャプチャ（容量が大きく、外部機器のMACアドレスを含む）
+captures/
+*.pcap
+*.pcapng
+
+# 解析結果
+out/
+
+# 機器対応表（MACアドレスを含む。ひな形の devices.example.csv は残す）
+devices.csv
+
+# Python の仮想環境とキャッシュ
+.venv/
+__pycache__/
+
+# macOS が作るファイル
+.DS_Store

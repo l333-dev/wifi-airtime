@@ -1,0 +1,6 @@
+# 機器対応表のひな形。devices.csv にコピーして、自分の機器のMACアドレスと名前を書く
+# 使い方: python ana.py captures --devices devices.csv
+# # から始まる行はコメント。ここに無い送信元は "external"（外部の機器）として数える
+mac,name
+00:00:00:00:00:01,Pi1
+00:00:00:00:00:02,Pi2
