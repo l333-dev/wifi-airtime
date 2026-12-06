@@ -9,10 +9,14 @@
   summary_type.csv        ファイル×type別の占有時間・占有率
   summary_cast.csv        ファイル×宛先の種類（ブロードキャスト等）別
   summary_device.csv      ファイル×送信元の機器別
+  summary_retry.csv       ファイル×再送かどうか別
+  summary_proto.csv       ファイル×中身のプロトコル別（ARP、mDNS など）
+  beacon_capture.csv      ファイル×Beacon送信元ごとの取得率（取りこぼしの推定）
 
 エアタイムの定義:
   フレーム1つの送信時間（プリアンブル＋ヘッダ＋データ）だけを数える。
   SIFS/DIFS/バックオフなど、フレームの間の待ち時間は含まない。
+  モニターが取りこぼしたフレームは数えられないので、値は下限の推定値になる。
 """
 
 import argparse  # コマンドライン引数（python ana.py の後ろに書く指定）を扱う標準ライブラリ
@@ -21,6 +25,7 @@ from pathlib import Path  # フォルダやファイルのパスを扱う標準�
 
 import pandas as pd  # 表（DataFrame）を扱うライブラリ。集計やCSV保存に使う
 from scapy.all import PcapReader, Dot11, RadioTap  # PcapReader: pcapを1パケットずつ読む / Dot11: Wi-Fiフレーム / RadioTap: 電波情報
+from scapy.all import ARP, EAPOL, ICMP, IP, IPv6, TCP, UDP  # データフレームの中身（プロトコル）の判定に使う
 
 
 # ============================================================
@@ -41,7 +46,24 @@ FREQ_5GHZ_START = 3000
 BROADCAST = "ff:ff:ff:ff:ff:ff"  # ブロードキャストの宛先アドレス
 
 # 集計の切り口。ここに列名を足すと、summary_<列名>.csv が増える
-GROUP_KEYS = ["type", "cast", "device", "retry"]
+GROUP_KEYS = ["type", "cast", "device", "retry", "proto"]
+
+# Beaconの送信間隔（秒）。手順書の beacon_int 100TU = 100 × 1.024ミリ秒
+BEACON_INTERVAL_S = 0.1024
+
+# シーケンス番号は 0〜4095 で一周する（12ビット）
+SEQ_MODULO = 4096
+
+# よく出るUDPのポート番号と、その名前（proto列に使う）。足したければここに書く
+UDP_PORT_NAMES = {
+  5353: "mDNS",    # マルチキャストDNS（avahi）。宛先 224.0.0.251
+  67: "DHCP", 68: "DHCP",
+  5355: "LLMNR",
+  1900: "SSDP",
+  137: "NetBIOS", 138: "NetBIOS",
+  123: "NTP",
+  53: "DNS",
+}
 
 # CCK/DSSS で使われる速度（Mbps）。これ以外の速度は OFDM として計算する
 # （ChannelFlags の "Dynamic_CCK_OFDM" に "CCK" の文字が含まれるため、文字列では判定しない）
@@ -159,6 +181,65 @@ def classify_cast(dst):
   return "unicast"
 
 
+def destination_address(d):
+  """本当の宛先（DA: Destination Address）を返す
+
+  データフレームでは、addr1 は「この区間の受信者」で、本当の宛先とは限らない。
+  ToDS / FromDS ビットで、どのアドレス欄が DA かが決まる:
+    ToDS=0          → DA = addr1（AP→STA、または直接通信）
+    ToDS=1, FromDS=0 → DA = addr3（STA→AP。addr1 は AP）
+    ToDS=1, FromDS=1 → DA = addr3（WDS。今の構成では出ないはず）
+  管理・制御フレームは addr1 が宛先。
+  """
+  if d.type == 2 and d.FCfield.to_DS:
+    return d.addr3
+  return d.addr1
+
+
+def classify_proto(p, d):
+  """フレームの中身のプロトコルを、短い名前で返す（例: ARP、mDNS、TCP）"""
+  if d.type == 0:
+    return "mgmt"      # 管理フレーム（Beacon など）
+  if d.type == 1:
+    return "ctrl"      # 制御フレーム（ACK など）
+  # ここからデータフレーム
+  if d.subtype in (4, 12):
+    return "null"      # Null / QoS Null（中身なし。省電力の通知などに使う）
+  if d.FCfield.protected:
+    return "encrypted" # 暗号化されていて中身が見えない
+  if p.haslayer(ARP):
+    return "ARP"
+  if p.haslayer(EAPOL):
+    return "EAPOL"
+  if p.haslayer(UDP):
+    u = p[UDP]
+    # 送信元か宛先のポートが表にあれば、その名前を使う
+    for port in (u.dport, u.sport):
+      if port in UDP_PORT_NAMES:
+        return UDP_PORT_NAMES[port]
+    return "UDP_other"
+  if p.haslayer(TCP):
+    return "TCP"
+  if p.haslayer(ICMP):
+    return "ICMP"
+  if p.haslayer(IPv6):
+    return "IPv6_other"
+  if p.haslayer(IP):
+    if p[IP].proto == 2:
+      return "IGMP"    # マルチキャストグループへの参加の通知（IPのプロトコル番号2）
+    return "IPv4_other"
+  return "other"
+
+
+def ip_destination(p):
+  """IPの宛先アドレスを返す（IPでなければ None）"""
+  if p.haslayer(IP):
+    return p[IP].dst
+  if p.haslayer(IPv6):
+    return p[IPv6].dst
+  return None
+
+
 def load_devices(path):
   """機器対応表のCSV（列: mac, name）を読み、{MACアドレス: 機器名} の辞書を返す
 
@@ -207,8 +288,13 @@ def analyze_file(path, devices):
       short_preamble = bool(flags & FLAG_SHORT_PREAMBLE)
       bad_fcs = bool(flags & FLAG_BAD_FCS)
 
-      # 802.11フレームの長さ = 全体 - RadioTapヘッダ
-      frame_len = len(p) - r.get("len", 0)
+      # caplen: ファイルに保存された長さ。wirelen: 実際に受信した元の長さ
+      # tshark -s 256 などで先頭だけ保存すると caplen < wirelen になる。エアタイムには元の長さを使う
+      caplen = len(p)
+      wirelen = p.wirelen if p.wirelen is not None else caplen
+
+      # 802.11フレームの長さ = 元の長さ - RadioTapヘッダ
+      frame_len = wirelen - r.get("len", 0)
       # FCSがキャプチャに含まれていなければ、実際に送られた4バイト分を足す
       fcs_added = not (flags & FLAG_FCS)
       if fcs_added:
@@ -225,19 +311,36 @@ def analyze_file(path, devices):
       freq = r.get("ChannelFrequency")
       chflags = str(r.get("ChannelFlags"))
 
+      # 本当の宛先（DA）。cast はこれで判定する。addr1（この区間の受信者）での判定は rx_cast に残す
+      da = destination_address(d)
+
+      # シーケンス番号。SC（16ビット）の上位12ビット。制御フレーム（ACKなど）には無い
+      sc = getattr(d, "SC", None)
+      seq = sc >> 4 if sc is not None else None
+
       rows.append({
         "file": path.name,      # どのファイル由来か
         "time": float(p.time),  # 受信時刻（UNIX時刻・秒）。複数の機器をまたぐ時間比較にはこれを使う
         "len": len(p),          # パケット全体の長さ（バイト）。RadioTapヘッダを含む
-        "frame_len": frame_len, # 送信された802.11フレームの長さ（FCS込み）
+        "caplen": caplen,       # ファイルに保存された長さ（RadioTap込み）
+        "wirelen": wirelen,     # 実際に受信した元の長さ（RadioTap込み）。caplenより大きければ切り詰められている
+        "frame_len": frame_len, # 送信された802.11フレームの長さ（FCS込み）。wirelen から計算
         "fcs_added": fcs_added, # Trueなら、FCSの4バイトを計算で足した
         "bad_fcs": bad_fcs,     # Trueなら、受信時にFCSが合わなかった（壊れたフレーム）
         "type": d.type,         # 種別: 0=管理, 1=制御, 2=データ
         "subtype": d.subtype,   # サブ種別（例: 管理の8=Beacon）
         "retry": bool(d.FCfield.retry),  # 再送フレームなら True（Frame Control の Retry ビット）
+        "to_ds": bool(d.FCfield.to_DS),     # True: STA→AP 方向（Distribution System へ）
+        "from_ds": bool(d.FCfield.from_DS), # True: AP→STA 方向（Distribution System から）
+        "pm": bool(d.FCfield.pw_mgt),       # True: 送信元がこの後スリープに入る（省電力の通知）
+        "seq": seq,             # シーケンス番号（0〜4095）。取りこぼしの推定に使う
         "src": d.addr2,        # 送信元MACアドレス（ACKなど制御フレームではNoneのことがある）
-        "dst": d.addr1,         # 宛先MACアドレス
-        "cast": classify_cast(d.addr1),          # broadcast / multicast / unicast
+        "dst": d.addr1,         # この区間の受信者のMACアドレス（addr1）
+        "da": da,               # 本当の宛先のMACアドレス（DA）
+        "cast": classify_cast(da),               # 本当の宛先で判定: broadcast / multicast / unicast
+        "rx_cast": classify_cast(d.addr1),       # この区間の受信者(addr1)で判定（以前の cast と同じ）
+        "proto": classify_proto(p, d),           # 中身のプロトコル（ARP、mDNS、TCP など）
+        "ip_dst": ip_destination(p),             # IPの宛先アドレス（IPでなければ None）
         "device": device_name(d.addr2, devices), # 送信元の機器名（対応表から）
         "rate": rate,                            # 送信速度（Mbps）。HTでは None
         "mcs": mcs,                              # HTのMCS番号。HTでなければ None
@@ -292,6 +395,44 @@ def summarize(df, key):
   return table
 
 
+def beacon_capture(df):
+  """Beaconの送信元ごとに、モニターの取得率（取りこぼしの少なさ）を推定する
+
+  方法1（シーケンス番号）: 送信元のBeaconの番号は1ずつ増える。番号の飛びの分だけ取りこぼしたとみなす。
+    再送などで同じ番号が続いたものは1件として数える。番号は 0〜4095 で一周する。
+    取得率 = 受信できた番号の数 ÷（受信できた番号の数 + 取りこぼし件数）
+  方法2（送信間隔）: 最初と最後のBeaconの時刻差 ÷ Beacon間隔 + 1 を、送られたはずの件数とする。
+    方法1と大きく食い違う時は、番号の付け方が想定と違う（ドライバの仕様など）可能性がある。
+  """
+  beacons = df[(df["type"] == 0) & (df["subtype"] == 8) & df["seq"].notna()]
+  rows = []
+  for src, g in beacons.groupby("src"):
+    g = g.sort_values("time")
+    seqs = g["seq"].astype(int)
+    # 直前と同じ番号（再送や重複受信）は1件にまとめる
+    unique = seqs[seqs != seqs.shift()]
+    # 隣り合う番号の差。0〜4095 の一周をまたいでも正しく出るよう、4096 で割った余りを取る
+    steps = unique.diff().dropna() % SEQ_MODULO
+    lost = int((steps - 1).clip(lower=0).sum())  # 差が1なら取りこぼし0、差が3なら2件
+    received = len(unique)
+
+    span = g["time"].iloc[-1] - g["time"].iloc[0]
+    expected = round(span / BEACON_INTERVAL_S) + 1
+
+    rows.append({
+      "file": df["file"].iloc[0],
+      "src": src,
+      "device": g["device"].iloc[0],
+      "beacons": len(g),                     # 受信したBeaconの件数（重複込み）
+      "unique_seq": received,                # 重複を除いた件数
+      "lost_by_seq": lost,                   # 番号の飛びから推定した取りこぼし件数
+      "rate_by_seq": received / (received + lost) if received + lost else float("nan"),
+      "expected_by_interval": expected,      # 送信間隔から見た、送られたはずの件数
+      "rate_by_interval": received / expected if expected else float("nan"),
+    })
+  return pd.DataFrame(rows)
+
+
 # ============================================================
 # コマンドラインからの実行
 # ============================================================
@@ -325,6 +466,7 @@ def main():
   # 3. ファイルごとに解析・集計し、CSVに保存する
   frames = []                                  # 各ファイルの表（あとで all.csv にする）
   summaries = {key: [] for key in GROUP_KEYS}  # 切り口ごとの集計表をためる
+  captures = []                                # Beacon取得率の表をためる
   for path in files:
     print("解析中:", path.name)
     df = analyze_file(path, devices)
@@ -333,6 +475,15 @@ def main():
       continue
     df.to_csv(output_dir / (path.stem + ".csv"), index=False)
     report_missing(df)
+    # 保存長が元の長さより短いフレーム（tshark -s などで切り詰められたもの）の件数
+    truncated = int((df["caplen"] < df["wirelen"]).sum())
+    if truncated:
+      print(f"  切り詰められたフレーム: {truncated}件（エアタイムは元の長さで計算しています）")
+    # WDS（ToDS=1 かつ FromDS=1）は今の構成では出ないはず。出たら件数を表示する
+    wds = int((df["to_ds"] & df["from_ds"]).sum())
+    if wds:
+      print(f"  WDS（ToDS=1, FromDS=1）のフレーム: {wds}件")
+    captures.append(beacon_capture(df))
     # 集計はファイルごとに行う（同じフレームを別のファイルで二重に数えないため）
     for key in GROUP_KEYS:
       summaries[key].append(summarize(df, key))
@@ -349,6 +500,9 @@ def main():
   # 5. 切り口ごとに、全ファイル分の集計表を1つのCSVにまとめる
   for key in GROUP_KEYS:
     pd.concat(summaries[key], ignore_index=True).to_csv(output_dir / f"summary_{key}.csv", index=False)
+
+  # 6. Beaconの取得率（ファイル×送信元）
+  pd.concat(captures, ignore_index=True).to_csv(output_dir / "beacon_capture.csv", index=False)
 
   print("保存しました:", output_dir)
 
