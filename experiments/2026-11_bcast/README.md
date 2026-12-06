@@ -17,9 +17,9 @@ python experiments/2026-11_bcast/report.py out
 
 | ファイル | 内容 |
 |---|---|
-| `1_total_occupancy.csv` | 全送信元の合計の占有率（条件×チャネル×日） |
+| `1_total_occupancy.csv` | 全送信元の合計の占有率（条件×チャネル×日。同じ条件のファイルが複数あれば平均） |
 | `2_own_breakdown.csv` | ch1 の自分の機器だけの占有率（宛先の種類、AP の Beacon、再送、外部） |
 | `3_group_after_beacon.csv` | AP のグループ宛てデータが Beacon の何ミリ秒後に出たか（省電力・DTIM の確認） |
 | `4_own_frame_kinds.csv` | ch1 の自分の機器のフレームを、種類×宛先×プロトコルで数えたもの |
 | `5_power_save.csv` | 自分の機器ごとの Null Data と PM=1 の件数 |
-| `6_ap_beacon_capture.csv` | AP の Beacon 取得率 |
+| `6_ap_beacon_capture.csv` | AP の Beacon 取得率（送信間隔からとシーケンス番号からの2通り） |

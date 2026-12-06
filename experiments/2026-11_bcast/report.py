@@ -59,9 +59,20 @@ def pct(airtime_us, duration_s):
 # ============================================================
 
 def total_occupancy(out_dir):
-  """表1: 全送信元の合計の占有率（%）。条件×チャネル×日"""
+  """表1: 全送信元の合計の占有率（%）。条件×チャネル×日
+
+  先にファイルごとに合計し（そのファイルの占有率）、それを条件×チャネル×日の表にする。
+  同じ条件のファイルが2つ以上ある（runを分けた）時は平均にし、その旨を表示する。
+  （ファイルをまたいで足すと、占有率が2倍、3倍になってしまうため）
+  """
   c = add_condition(pd.read_csv(out_dir / "summary_cast.csv"))
-  return (c.groupby(["cond", "ch", "day"])["occupancy"].sum() * 100).unstack("day").round(2)
+  per_file = c.groupby(["file", "cond", "ch", "day"])["occupancy"].sum().reset_index()
+  counts = per_file.groupby(["cond", "ch", "day"]).size()
+  if (counts > 1).any():
+    print("注意: 同じ条件×チャネル×日のファイルが複数あるので、表1は平均です:")
+    print(counts[counts > 1].to_string())
+  table = per_file.groupby(["cond", "ch", "day"])["occupancy"].mean() * 100
+  return table.unstack("day").round(2)
 
 
 def own_breakdown(frames, path):
@@ -175,11 +186,17 @@ def main():
   print("\n== 表5: Null Data と PM=1 の件数\n", t5.to_string(index=False))
 
   # 表6: APのBeacon取得率（ana.py の beacon_capture.csv から）
+  # シーケンス番号から（by_seq）と送信間隔から（by_interval）の2通りを並べる。
+  # 番号のカウンタを他の管理フレームと共有していると by_seq は低めに出るので、両方が近いか確かめる
   b = add_condition(pd.read_csv(out_dir / "beacon_capture.csv"))
-  t6 = b[b["device"] == AP_NAME].pivot_table(index=["cond", "ch"], columns="day", values="rate_by_seq")
+  ap = b[b["device"] == AP_NAME]
+  t6 = ap.pivot_table(index=["cond", "ch"], columns="day", values=["rate_by_seq", "rate_by_interval"])
   t6 = (t6 * 100).round(1)
   t6.to_csv(report_dir / "6_ap_beacon_capture.csv")
-  print("\n== 表6: APのBeacon取得率（%、シーケンス番号から）\n", t6)
+  print("\n== 表6: APのBeacon取得率（%。rate_by_interval＝送信間隔から、rate_by_seq＝シーケンス番号から）\n", t6)
+  if "seq_jumps" in ap and (ap["seq_jumps"] > 0).any():
+    print("注意: APのBeacon番号が大きく戻ったファイルがあります（APの再起動など）:")
+    print(ap.loc[ap["seq_jumps"] > 0, ["file", "seq_jumps"]].to_string(index=False))
   print("\n表4（フレームの種類別）は", report_dir / "4_own_frame_kinds.csv", "を見てください")
 
 

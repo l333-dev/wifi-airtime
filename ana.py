@@ -15,8 +15,9 @@
   beacon_capture.csv      ファイル×Beacon送信元ごとの取得率（取りこぼしの推定）
 
 エアタイムを計算できる方式:
-  CCK/DSSS、OFDM（802.11a/g）、HT（802.11n、MCS 0〜31）。RadioTapヘッダ付きのキャプチャが必要。
-  VHT（11ac）、HE（11ax）、RadioTap以外の形式（PPIなど）は計算できず、件数と内訳を表示して集計から外す。
+  CCK/DSSS、OFDM（802.11a/g）、HT-mixed（802.11n、MCS 0〜31、STBC、A-MPDU）。RadioTapヘッダ付きのキャプチャが必要。
+  VHT（11ac）、HE（11ax）、HT-greenfield、規格に無い速度、RadioTap以外の形式（PPIなど）は計算できず、
+  件数と内訳（phy列）を表示して集計から外す。
 
 エアタイムの定義:
   フレーム1つの送信時間（プリアンブル＋ヘッダ＋データ）だけを数える。
@@ -70,17 +71,28 @@ UDP_PORT_NAMES = {
   53: "DNS",
 }
 
-# CCK/DSSS で使われる速度（Mbps）。これ以外の速度は OFDM として計算する
+# CCK/DSSS で使われる速度（Mbps）
 # （ChannelFlags の "Dynamic_CCK_OFDM" に "CCK" の文字が含まれるため、文字列では判定しない）
 CCK_RATES = {1.0, 2.0, 5.5, 11.0}
+
+# OFDM（802.11a/g）で使われる速度（Mbps）。CCKにもOFDMにも無い速度（ドライバがHTの速度を
+# Rateに入れてくる場合など）は、間違った式で計算しないよう、計算できないフレームとして扱う
+OFDM_RATES = {6.0, 9.0, 12.0, 18.0, 24.0, 36.0, 48.0, 54.0}
 
 # HT(802.11n)で、1空間ストリーム・1シンボルあたりに運べるデータビット数（MCS 0〜7）
 # 規格（IEEE 802.11-2020 19章）の表の値。20MHz と 40MHz で違う
 HT_BITS_20MHZ = [26, 52, 78, 104, 156, 208, 234, 260]
 HT_BITS_40MHZ = [54, 108, 162, 216, 324, 432, 486, 540]
 
-# HT-LTF（チャネル推定用の信号）の数。空間ストリーム数で決まる（3ストリームでも4個）
+# HT-LTF（チャネル推定用の信号）の数。時空間ストリーム数（空間ストリーム数＋STBCの数）で決まる（3でも4個）
 HT_LTF_COUNT = {1: 1, 2: 2, 3: 4, 4: 4}
+
+# BCC符号器の数が2個になる境目。1シンボルで運ぶビット数がこれを超える（300Mbps超）と2個になり、
+# TAIL(6ビット)も符号器の数だけ付く。MCS 0〜31 では、40MHz・3〜4ストリームの高いMCSだけが該当する
+HT_TWO_ENCODERS_BITS = 1080
+
+# A-MPDU（複数のフレームを1回の送信にまとめたもの）で、各フレームの前に付く区切り（デリミタ）の長さ（バイト）
+AMPDU_DELIMITER_LEN = 4
 
 
 # ============================================================
@@ -118,29 +130,37 @@ def airtime_ofdm(frame_len, rate, freq):
   return 20 + n_sym * 4 + signal_extension(freq)
 
 
-def airtime_ht(frame_len, mcs, bw40, short_gi, freq):
+def airtime_ht(frame_len, mcs, bw40, short_gi, freq, stbc=0):
   """HT-mixed（802.11n）の送信時間。MCS 0〜31 に対応。範囲外なら None
 
+  frame_len: 送るデータの長さ（バイト）。A-MPDUでは、まとめた全体（PSDU）の長さを渡す
   mcs: MCS番号。0〜7 は1ストリーム、8〜15 は2ストリーム…
   bw40: Trueなら40MHz幅、Falseなら20MHz幅
   short_gi: Trueならショートガードインターバル（1シンボル3.6マイクロ秒）
   freq: 周波数（MHz）。信号拡張を足すかどうかの判定に使う
+  stbc: STBCのストリーム数（0=STBCなし）。STBCではシンボル数を偶数にそろえ、HT-LTFも増える
 
-  まだ補正していない点（HTユニキャストが実際に取れてから対応する）:
-    - LDPC（fec列が1）のフレームは TAIL(6ビット) が無いが、ここでは足している
-    - STBC（stbc列が1以上）のフレームはシンボル数を偶数に切り上げるが、ここではしていない
+  LDPC（fec列が1）のフレームも、BCC（TAILあり）の式で計算している。
+  LDPCの正確な手順は長く、BCCの式との差は最大1シンボル（4マイクロ秒。STBCなら8）なので、
+  件数を表示するだけにしている。
   """
   if mcs is None or not 0 <= mcs <= 31:
     return None
   streams = mcs // 8 + 1  # 空間ストリーム数
+  n_sts = streams + stbc  # 時空間ストリーム数（STBCで増える分を足す）
+  if n_sts > 4:
+    return None  # 規格に無い組み合わせ（RadioTapの値がおかしい）
   table = HT_BITS_40MHZ if bw40 else HT_BITS_20MHZ
   bits_per_symbol = table[mcs % 8] * streams
+  n_es = 2 if bits_per_symbol > HT_TWO_ENCODERS_BITS else 1  # BCC符号器の数
+  m_stbc = 2 if stbc else 1  # STBCなら、シンボル数を2の倍数にそろえる
 
   # 先頭の固定部分: L-STF(8) + L-LTF(8) + L-SIG(4) + HT-SIG(8) + HT-STF(4) + HT-LTF(4×個数)
-  preamble = 8 + 8 + 4 + 8 + 4 + 4 * HT_LTF_COUNT[streams]
+  preamble = 8 + 8 + 4 + 8 + 4 + 4 * HT_LTF_COUNT[n_sts]
 
-  # データのシンボル数。SERVICE(16) + データ(8×長さ) + TAIL(6) を切り上げで割る
-  n_sym = math.ceil((16 + 8 * frame_len + 6) / bits_per_symbol)
+  # データのシンボル数。SERVICE(16) + データ(8×長さ) + TAIL(6×符号器の数) を切り上げで割る
+  # STBCでは、2シンボル単位で切り上げる（規格の式: m_STBC × ceil(ビット数 ÷ (m_STBC × 1シンボルのビット数))）
+  n_sym = m_stbc * math.ceil((16 + 8 * frame_len + 6 * n_es) / (m_stbc * bits_per_symbol))
   if short_gi:
     # ショートGIは1シンボル3.6マイクロ秒。合計は4マイクロ秒単位に切り上げる（規格の決まり）
     data_time = 4 * math.ceil(n_sym * 3.6 / 4)
@@ -151,20 +171,39 @@ def airtime_ht(frame_len, mcs, bw40, short_gi, freq):
   return preamble + data_time + signal_extension(freq)
 
 
-def calc_airtime(frame_len, rate, short_preamble, mcs, bw40, short_gi, freq):
-  """フレームの方式を見分けて、上の3つの計算のどれかを呼ぶ。計算できなければ None"""
-  if frame_len is None:
-    return None
+def phy_type(rate, mcs, greenfield, vht, he):
+  """フレームの送信方式（PHY）を見分けて、名前を返す
+
+  CCK / OFDM / HT は計算できる。HT-GF / VHT / HE / unknown は計算できない（集計から外れる）。
+  """
   # MCS番号があれば HT（rate は入っていない）
   if mcs is not None:
-    return airtime_ht(frame_len, mcs, bw40, short_gi, freq)
-  if rate is None:
-    return None
-  # 速度で方式を見分ける。1/2/5.5/11 Mbps は CCK、それ以外（6〜54 Mbps）は OFDM
-  # CCK は信号拡張が無いので freq を渡さない
+    # HT-greenfield はプリアンブルの形が違う。ほとんど使われないので計算しない
+    return "HT-GF" if greenfield else "HT"
+  if vht:
+    return "VHT"
+  if he:
+    return "HE"
+  # 速度で方式を見分ける。1/2/5.5/11 Mbps は CCK、6〜54 Mbps は OFDM
   if rate in CCK_RATES:
+    return "CCK"
+  if rate in OFDM_RATES:
+    return "OFDM"
+  return "unknown"  # 速度が無い、0、または規格に無い値
+
+
+def calc_airtime(phy, frame_len, rate, short_preamble, mcs, bw40, short_gi, stbc, freq):
+  """phy（送信方式）に合わせて、上の3つの計算のどれかを呼ぶ。計算できなければ None"""
+  if frame_len is None:
+    return None
+  if phy == "HT":
+    return airtime_ht(frame_len, mcs, bw40, short_gi, freq, stbc)
+  # CCK は信号拡張が無いので freq を渡さない
+  if phy == "CCK":
     return airtime_cck(frame_len, rate, short_preamble)
-  return airtime_ofdm(frame_len, rate, freq)
+  if phy == "OFDM":
+    return airtime_ofdm(frame_len, rate, freq)
+  return None
 
 
 # ============================================================
@@ -207,6 +246,8 @@ def classify_proto(p, d):
     return "mgmt"      # 管理フレーム（Beacon など）
   if d.type == 1:
     return "ctrl"      # 制御フレーム（ACK など）
+  if d.type == 3:
+    return "ext"       # 拡張フレーム（802.11ah などの新しい種別。データフレームではない）
   # ここからデータフレーム
   if d.subtype in (4, 12):
     return "null"      # Null / QoS Null（中身なし。省電力の通知などに使う）
@@ -274,6 +315,139 @@ def device_name(src, devices):
 # 1ファイルの解析と集計
 # ============================================================
 
+def parse_frame(p, path, devices):
+  """1パケットを、表の1行（辞書）にする。Wi-Fi(802.11)でないパケットなら None を返す"""
+  # Wi-Fi(802.11)でないパケットは飛ばす
+  if not p.haslayer(Dot11):
+    return None
+  # d: Wi-Fi部分（種別やアドレス）、r: 電波情報の辞書（RadioTapが無ければ空）
+  d = p[Dot11]
+  r = p[RadioTap].fields if p.haslayer(RadioTap) else {}
+
+  # Flags を数値にする（無ければ0）。各ビットの意味は上の設定値を参照
+  flags = int(r.get("Flags") or 0)
+  short_preamble = bool(flags & FLAG_SHORT_PREAMBLE)
+  bad_fcs = bool(flags & FLAG_BAD_FCS)
+
+  # caplen: ファイルに保存された長さ。wirelen: 実際に受信した元の長さ
+  # tshark -s 256 などで先頭だけ保存すると caplen < wirelen になる。エアタイムには元の長さを使う
+  caplen = len(p)
+  wirelen = p.wirelen if p.wirelen is not None else caplen
+
+  # 802.11フレームの長さ = 元の長さ - RadioTapヘッダ
+  frame_len = wirelen - r.get("len", 0)
+  # FCSがキャプチャに含まれていなければ、実際に送られた4バイト分を足す
+  fcs_added = not (flags & FLAG_FCS)
+  if fcs_added:
+    frame_len += FCS_LEN
+
+  # HT(802.11n)の情報。HTでないフレームでは None になる
+  mcs = r.get("MCS_index")
+  bw40 = r.get("MCS_bandwidth") == 1   # 0=20MHz, 1=40MHz（2と3は40MHzのうち片側20MHzだけを使う送信）
+  short_gi = r.get("guard_interval") == 1  # 0=ロングGI, 1=ショートGI
+  fec = r.get("FEC_type")        # 誤り訂正の方式: 0=BCC, 1=LDPC（HTでなければ None）
+  stbc = r.get("STBC_streams")   # STBCのストリーム数: 0=STBCなし（HTでなければ None）
+  greenfield = r.get("HT_format") == 1  # 0=HT-mixed（普通の形）, 1=HT-greenfield
+
+  # RadioTapに VHT（11ac）や HE（11ax）の情報があるか。present は「どの情報が入っているか」の印
+  present = r.get("present")
+  vht = bool(present and present.VHT)
+  he = bool(present and present.HE)
+
+  # A-MPDUの番号。同じ番号のフレームは、まとめて1回で送られたもの。A-MPDUでなければ None
+  ampdu_ref = r.get("A_MPDU_ref")
+
+  rate = r.get("Rate")
+  freq = r.get("ChannelFrequency")
+  chflags = str(r.get("ChannelFlags"))
+  phy = phy_type(rate, mcs, greenfield, vht, he)
+
+  # 本当の宛先（DA）。cast はこれで判定する。addr1（この区間の受信者）での判定は rx_cast に残す
+  da = destination_address(d)
+
+  # シーケンス番号。SC（16ビット）の上位12ビット。制御フレーム（ACKなど）には無い
+  sc = getattr(d, "SC", None)
+  seq = sc >> 4 if sc is not None else None
+
+  # Beaconなら、Beaconに書かれた送信間隔（TU）。Beacon以外は None
+  beacon_int = p[Dot11Beacon].beacon_interval if p.haslayer(Dot11Beacon) else None
+
+  return {
+    "file": path.name,      # どのファイル由来か
+    "time": float(p.time),  # 受信時刻（UNIX時刻・秒）。複数の機器をまたぐ時間比較にはこれを使う
+    "caplen": caplen,       # ファイルに保存された長さ（RadioTap込み）
+    "wirelen": wirelen,     # 実際に受信した元の長さ（RadioTap込み）。caplenより大きければ切り詰められている
+    "frame_len": frame_len, # 送信された802.11フレームの長さ（FCS込み）。wirelen から計算
+    "fcs_added": fcs_added, # Trueなら、FCSの4バイトを計算で足した
+    "bad_fcs": bad_fcs,     # Trueなら、受信時にFCSが合わなかった（壊れたフレーム）
+    "type": d.type,         # 種別: 0=管理, 1=制御, 2=データ
+    "subtype": d.subtype,   # サブ種別（例: 管理の8=Beacon）
+    "retry": bool(d.FCfield.retry),  # 再送フレームなら True（Frame Control の Retry ビット）
+    "to_ds": bool(d.FCfield.to_DS),     # True: STA→AP 方向（Distribution System へ）
+    "from_ds": bool(d.FCfield.from_DS), # True: AP→STA 方向（Distribution System から）
+    "pm": bool(d.FCfield.pw_mgt),       # True: 送信元がこの後スリープに入る（省電力の通知）
+    "seq": seq,             # シーケンス番号（0〜4095）。取りこぼしの推定に使う
+    "beacon_int_tu": beacon_int,  # Beaconの送信間隔（TU。1TU=1.024ミリ秒）。Beacon以外は None
+    "src": d.addr2,        # 送信元MACアドレス（ACKなど制御フレームではNoneのことがある）
+    "dst": d.addr1,         # この区間の受信者のMACアドレス（addr1）
+    "da": da,               # 本当の宛先のMACアドレス（DA）
+    "cast": classify_cast(da),               # 本当の宛先で判定: broadcast / multicast / unicast
+    "rx_cast": classify_cast(d.addr1),       # この区間の受信者(addr1)で判定（以前の cast と同じ）
+    "proto": classify_proto(p, d),           # 中身のプロトコル（ARP、mDNS、TCP など）
+    "ip_dst": ip_destination(p),             # IPの宛先アドレス（IPでなければ None）
+    "device": device_name(d.addr2, devices), # 送信元の機器名（対応表から）
+    "phy": phy,                              # 送信方式: CCK / OFDM / HT（計算できる）、HT-GF / VHT / HE / unknown（できない）
+    "rate": rate,                            # 送信速度（Mbps）。HTでは None
+    "mcs": mcs,                              # HTのMCS番号。HTでなければ None
+    "bw40": bw40,                            # HTで40MHz幅なら True
+    "short_gi": short_gi,                    # HTでショートGIなら True
+    "fec": fec,                              # HTの誤り訂正: 0=BCC, 1=LDPC（LDPCもBCCの式で近似。差は最大1シンボル）
+    "stbc": stbc,                            # HTのSTBC: 0=なし（計算に反映している）
+    "ampdu_ref": ampdu_ref,                  # A-MPDUの番号。同じ番号のフレームは1回の送信（A-MPDUでなければ None）
+    "short_preamble": short_preamble,        # CCKでショートプリアンブルなら True
+    "freq": freq,                            # 周波数（MHz）。2412ならチャネル1
+    "rssi": r.get("dBm_AntSignal"),          # 受信信号強度（dBm）。0に近いほど強い
+    "mac_ts": r.get("mac_timestamp"),        # 機器の内部時計（マイクロ秒）。機器をまたぐ比較には使えない
+    "chflags": chflags,                      # 変調方式（CCK、OFDM など）。記録用。方式の判定には phy を使う
+    # 送信時間（マイクロ秒）。A-MPDUのフレームは、あとで apply_ampdu() で計算し直す
+    "airtime": calc_airtime(phy, frame_len, rate, short_preamble, mcs, bw40, short_gi, stbc or 0, freq),
+  }
+
+
+def apply_ampdu(df):
+  """A-MPDU（まとめて1回で送られたフレーム）のエアタイムを計算し直す
+
+  A-MPDUでは、プリアンブルは全体で1回だけ。1フレームずつ計算するとプリアンブルを何回も数えてしまう。
+  そこで、同じ番号（ampdu_ref）のフレームをまとめて全体の送信時間を1回計算し、
+  各フレームの長さの割合で分ける（合計は全体の送信時間と一致する）。
+
+  全体の長さ（PSDU）= 各フレームの（区切り4バイト + フレーム長 + 4バイト境界までの詰め物）の合計。
+  最後のフレームには詰め物を付けない。
+  モニターが取りこぼしたフレームは足せないので、全体の長さは少なめ（下限）になる。
+  RadioTapにA-MPDUの情報を入れないドライバでは、この補正はできない（1フレームずつの計算のまま）。
+  """
+  # 全フレームが計算できた時は airtime 列が整数型になり、割り算の結果（小数）を入れられないので、小数型にしておく
+  df["airtime"] = df["airtime"].astype(float)
+  df["ampdu_n"] = pd.NA  # 同じA-MPDUに入っていたフレームの数（確認用）。A-MPDUでなければ空
+  ht = df[df["ampdu_ref"].notna() & (df["phy"] == "HT")]
+  for ref, g in ht.groupby("ampdu_ref"):
+    g = g.sort_values("time")
+    sub = AMPDU_DELIMITER_LEN + g["frame_len"]  # 区切り + フレーム
+    sizes = sub + (-sub) % 4                    # 4バイト境界まで詰め物を足す
+    sizes.iloc[-1] = sub.iloc[-1]               # 最後のフレームは詰め物なし
+    psdu_len = int(sizes.sum())
+    # 送信の設定（MCSなど）は、同じA-MPDUの中では同じ。最初のフレームの値を使う
+    first = g.iloc[0]
+    stbc = 0 if pd.isna(first["stbc"]) else int(first["stbc"])  # 表の空欄（NaN）は0として扱う
+    total = airtime_ht(psdu_len, int(first["mcs"]), bool(first["bw40"]), bool(first["short_gi"]),
+                       first["freq"], stbc)
+    if total is None:
+      continue
+    df.loc[g.index, "airtime"] = total * sizes / psdu_len
+    df.loc[g.index, "ampdu_n"] = len(g)
+  return df
+
+
 def analyze_file(path, devices):
   """1つのキャプチャファイルを、1フレーム1行の表(DataFrame)にして返す"""
   rows = []  # 1パケット=1行の辞書をためるリスト。最後に表へ変換する
@@ -281,105 +455,50 @@ def analyze_file(path, devices):
   # PcapReader は1パケットずつ読む（大きなファイルでもメモリを使い切らない）
   with PcapReader(str(path)) as reader:
     for p in reader:
-      # Wi-Fi(802.11)でないパケットは飛ばす
-      if not p.haslayer(Dot11):
-        continue
-      # d: Wi-Fi部分（種別やアドレス）、r: 電波情報の辞書（RadioTapが無ければ空）
-      d = p[Dot11]
-      r = p[RadioTap].fields if p.haslayer(RadioTap) else {}
+      row = parse_frame(p, path, devices)
+      if row is not None:
+        rows.append(row)
 
-      # Flags を数値にする（無ければ0）。各ビットの意味は上の設定値を参照
-      flags = int(r.get("Flags") or 0)
-      short_preamble = bool(flags & FLAG_SHORT_PREAMBLE)
-      bad_fcs = bool(flags & FLAG_BAD_FCS)
-
-      # caplen: ファイルに保存された長さ。wirelen: 実際に受信した元の長さ
-      # tshark -s 256 などで先頭だけ保存すると caplen < wirelen になる。エアタイムには元の長さを使う
-      caplen = len(p)
-      wirelen = p.wirelen if p.wirelen is not None else caplen
-
-      # 802.11フレームの長さ = 元の長さ - RadioTapヘッダ
-      frame_len = wirelen - r.get("len", 0)
-      # FCSがキャプチャに含まれていなければ、実際に送られた4バイト分を足す
-      fcs_added = not (flags & FLAG_FCS)
-      if fcs_added:
-        frame_len += FCS_LEN
-
-      # HT(802.11n)の情報。HTでないフレームでは None になる
-      mcs = r.get("MCS_index")
-      bw40 = r.get("MCS_bandwidth") == 1   # 0=20MHz, 1=40MHz
-      short_gi = r.get("guard_interval") == 1  # 0=ロングGI, 1=ショートGI
-      fec = r.get("FEC_type")        # 誤り訂正の方式: 0=BCC, 1=LDPC（HTでなければ None）
-      stbc = r.get("STBC_streams")   # STBCのストリーム数: 0=STBCなし（HTでなければ None）
-
-      rate = r.get("Rate")
-      freq = r.get("ChannelFrequency")
-      chflags = str(r.get("ChannelFlags"))
-
-      # 本当の宛先（DA）。cast はこれで判定する。addr1（この区間の受信者）での判定は rx_cast に残す
-      da = destination_address(d)
-
-      # シーケンス番号。SC（16ビット）の上位12ビット。制御フレーム（ACKなど）には無い
-      sc = getattr(d, "SC", None)
-      seq = sc >> 4 if sc is not None else None
-
-      # Beaconなら、Beaconに書かれた送信間隔（TU）。Beacon以外は None
-      beacon_int = p[Dot11Beacon].beacon_interval if p.haslayer(Dot11Beacon) else None
-
-      rows.append({
-        "file": path.name,      # どのファイル由来か
-        "time": float(p.time),  # 受信時刻（UNIX時刻・秒）。複数の機器をまたぐ時間比較にはこれを使う
-        "len": len(p),          # パケット全体の長さ（バイト）。RadioTapヘッダを含む
-        "caplen": caplen,       # ファイルに保存された長さ（RadioTap込み）
-        "wirelen": wirelen,     # 実際に受信した元の長さ（RadioTap込み）。caplenより大きければ切り詰められている
-        "frame_len": frame_len, # 送信された802.11フレームの長さ（FCS込み）。wirelen から計算
-        "fcs_added": fcs_added, # Trueなら、FCSの4バイトを計算で足した
-        "bad_fcs": bad_fcs,     # Trueなら、受信時にFCSが合わなかった（壊れたフレーム）
-        "type": d.type,         # 種別: 0=管理, 1=制御, 2=データ
-        "subtype": d.subtype,   # サブ種別（例: 管理の8=Beacon）
-        "retry": bool(d.FCfield.retry),  # 再送フレームなら True（Frame Control の Retry ビット）
-        "to_ds": bool(d.FCfield.to_DS),     # True: STA→AP 方向（Distribution System へ）
-        "from_ds": bool(d.FCfield.from_DS), # True: AP→STA 方向（Distribution System から）
-        "pm": bool(d.FCfield.pw_mgt),       # True: 送信元がこの後スリープに入る（省電力の通知）
-        "seq": seq,             # シーケンス番号（0〜4095）。取りこぼしの推定に使う
-        "beacon_int_tu": beacon_int,  # Beaconの送信間隔（TU。1TU=1.024ミリ秒）。Beacon以外は None
-        "src": d.addr2,        # 送信元MACアドレス（ACKなど制御フレームではNoneのことがある）
-        "dst": d.addr1,         # この区間の受信者のMACアドレス（addr1）
-        "da": da,               # 本当の宛先のMACアドレス（DA）
-        "cast": classify_cast(da),               # 本当の宛先で判定: broadcast / multicast / unicast
-        "rx_cast": classify_cast(d.addr1),       # この区間の受信者(addr1)で判定（以前の cast と同じ）
-        "proto": classify_proto(p, d),           # 中身のプロトコル（ARP、mDNS、TCP など）
-        "ip_dst": ip_destination(p),             # IPの宛先アドレス（IPでなければ None）
-        "device": device_name(d.addr2, devices), # 送信元の機器名（対応表から）
-        "rate": rate,                            # 送信速度（Mbps）。HTでは None
-        "mcs": mcs,                              # HTのMCS番号。HTでなければ None
-        "bw40": bw40,                            # HTで40MHz幅なら True
-        "short_gi": short_gi,                    # HTでショートGIなら True
-        "fec": fec,                              # HTの誤り訂正: 0=BCC, 1=LDPC（計算はまだBCC前提）
-        "stbc": stbc,                            # HTのSTBC: 0=なし（計算はまだSTBCなし前提）
-        "short_preamble": short_preamble,        # CCKでショートプリアンブルなら True
-        "freq": freq,                            # 周波数（MHz）。2412ならチャネル1
-        "rssi": r.get("dBm_AntSignal"),          # 受信信号強度（dBm）。0に近いほど強い
-        "mac_ts": r.get("mac_timestamp"),        # 機器の内部時計（マイクロ秒）。機器をまたぐ比較には使えない
-        "chflags": chflags,                      # 変調方式（CCK、OFDM など）
-        # 送信時間（マイクロ秒）。表にする前（ここ）で計算する
-        "airtime": calc_airtime(frame_len, rate, short_preamble, mcs, bw40, short_gi, freq),
-      })
-
-  return pd.DataFrame(rows)
+  df = pd.DataFrame(rows)
+  if df.empty:
+    return df
+  return apply_ampdu(df)
 
 
-def report_missing(df):
-  """エアタイムを計算できなかったフレームの件数と内訳を表示する
-
-  これらは集計の合計から外れるので、多い時は計算方式の追加が必要。
-  """
+def print_notes(df):
+  """1ファイル分の表を見て、結果を読む時に注意が必要なフレームの件数を表示する（無ければ何も出さない）"""
+  # エアタイムを計算できなかったフレーム。集計の合計から外れるので、多い時は計算方式の追加が必要
   missing = df[df["airtime"].isna()]
-  if missing.empty:
-    return
-  print(f"  エアタイムを計算できないフレーム: {len(missing)}件（集計から外れます）")
-  # dropna=False で、None の値も1つの分類として数える
-  print(missing.groupby(["type", "subtype", "chflags"], dropna=False).size().to_string())
+  if not missing.empty:
+    print(f"  エアタイムを計算できないフレーム: {len(missing)}件（集計から外れます）")
+    # dropna=False で、None の値も1つの分類として数える
+    print(missing.groupby(["phy", "type", "subtype"], dropna=False).size().to_string())
+
+  # 保存長が元の長さより短いフレーム（tshark -s などで切り詰められたもの）
+  truncated = int((df["caplen"] < df["wirelen"]).sum())
+  if truncated:
+    print(f"  切り詰められたフレーム: {truncated}件（エアタイムは元の長さで計算しています）")
+
+  # 受信時にFCSが合わなかったフレーム。電波は使っているのでエアタイムには数えるが、
+  # 中身（種別やアドレス）が壊れている可能性があるので、分類は当てにならない
+  bad = int(df["bad_fcs"].sum())
+  if bad:
+    print(f"  FCSエラーのフレーム: {bad}件（エアタイムには数えますが、分類は不確か）")
+
+  # LDPCのHTフレーム。BCCの式で近似している（差は最大1シンボル）
+  ldpc = int(((df["phy"] == "HT") & (df["fec"] == 1)).sum())
+  if ldpc:
+    print(f"  LDPCのHTフレーム: {ldpc}件（BCCの式で近似。1フレームの誤差は最大4マイクロ秒）")
+
+  # A-MPDUとしてまとめて計算し直したフレーム
+  ampdu = df["ampdu_n"].notna()
+  if ampdu.any():
+    print(f"  A-MPDUのフレーム: {int(ampdu.sum())}件（{df.loc[ampdu, 'ampdu_ref'].nunique()}回の送信にまとめて計算）")
+
+  # WDS/メッシュなどの4アドレス形式（ToDS=1 かつ FromDS=1）は、通常のAP構成では少ないので件数を表示する
+  wds = int((df["to_ds"] & df["from_ds"]).sum())
+  if wds:
+    print(f"  WDS（ToDS=1, FromDS=1）のフレーム: {wds}件")
 
 
 def summarize(df, key):
@@ -390,7 +509,9 @@ def summarize(df, key):
   """
   duration = df["time"].max() - df["time"].min()
 
-  table = df.groupby(key).agg(
+  # dropna=False: 値が空欄（例: --group-by mcs でHTでないフレーム）の行も1つの分類として残す。
+  # これが無いと、空欄の行が集計から黙って消え、合計が合わなくなる
+  table = df.groupby(key, dropna=False).agg(
     frames=("airtime", "size"),                         # フレーム数
     missing=("airtime", lambda x: int(x.isna().sum())), # エアタイムを計算できなかった数
     airtime_us=("airtime", "sum"),                      # エアタイム合計（マイクロ秒）
@@ -413,6 +534,12 @@ def beacon_capture(df):
   方法2（送信間隔）: 最初と最後のBeaconの時刻差 ÷ Beacon間隔 + 1 を、送られたはずの件数とする。
     Beacon間隔は、その送信元のBeaconに書かれた値（beacon_int_tu）の最頻値を使う。
     方法1と大きく食い違う時は、番号の付け方が想定と違う（ドライバの仕様など）可能性がある。
+
+  方法1の注意:
+    - 多くの機器は、Beaconと他の管理フレーム（Probe Responseなど）で同じ番号のカウンタを使う。
+      その場合、他のフレームが使った番号も「飛び」に見えるので、取得率は実際より低く出る。
+    - 番号が大きく戻った（差が2048以上）時は、APの再起動などでカウンタがリセットされたとみなし、
+      取りこぼしに数えない（数えると、1回のリセットで数千件の取りこぼしになってしまう）。件数は seq_jumps に出す。
   """
   beacons = df[(df["type"] == 0) & (df["subtype"] == 8) & df["seq"].notna()]
   rows = []
@@ -423,7 +550,9 @@ def beacon_capture(df):
     unique = seqs[seqs != seqs.shift()]
     # 隣り合う番号の差。0〜4095 の一周をまたいでも正しく出るよう、4096 で割った余りを取る
     steps = unique.diff().dropna() % SEQ_MODULO
-    lost = int((steps - 1).clip(lower=0).sum())  # 差が1なら取りこぼし0、差が3なら2件
+    # 差が半周（2048）以上なら、取りこぼしではなくカウンタのリセットや順番の入れ替わりとみなす
+    jumps = steps >= SEQ_MODULO // 2
+    lost = int((steps[~jumps] - 1).clip(lower=0).sum())  # 差が1なら取りこぼし0、差が3なら2件
     received = len(unique)
 
     # Beaconに書かれた送信間隔（TU）。送信元ごとに、いちばん多い値を使う
@@ -443,6 +572,7 @@ def beacon_capture(df):
       "beacons": len(g),                     # 受信したBeaconの件数（重複込み）
       "unique_seq": received,                # 重複を除いた件数
       "lost_by_seq": lost,                   # 番号の飛びから推定した取りこぼし件数
+      "seq_jumps": int(jumps.sum()),         # 番号が大きく戻った回数（リセットなど。取りこぼしには数えない）
       "rate_by_seq": received / (received + lost) if received + lost else float("nan"),
       "expected_by_interval": expected,      # 送信間隔から見た、送られたはずの件数
       "rate_by_interval": received / expected if expected else float("nan"),
@@ -506,15 +636,7 @@ def main():
       return
     analyzed += 1
     df.to_csv(output_dir / (path.stem + ".csv"), index=False)
-    report_missing(df)
-    # 保存長が元の長さより短いフレーム（tshark -s などで切り詰められたもの）の件数
-    truncated = int((df["caplen"] < df["wirelen"]).sum())
-    if truncated:
-      print(f"  切り詰められたフレーム: {truncated}件（エアタイムは元の長さで計算しています）")
-    # WDS/メッシュなどの4アドレス形式（ToDS=1 かつ FromDS=1）は、通常のAP構成では少ないので件数を表示する
-    wds = int((df["to_ds"] & df["from_ds"]).sum())
-    if wds:
-      print(f"  WDS（ToDS=1, FromDS=1）のフレーム: {wds}件")
+    print_notes(df)
     captures.append(beacon_capture(df))
     # 集計はファイルごとに行う（同じフレームを別のファイルで二重に数えないため）
     for key in group_keys:
