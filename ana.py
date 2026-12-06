@@ -35,7 +35,11 @@ FCS_LEN = 4                 # FCS（誤り検出用の符号）の長さ（バ�
 BROADCAST = "ff:ff:ff:ff:ff:ff"  # ブロードキャストの宛先アドレス
 
 # 集計の切り口。ここに列名を足すと、summary_<列名>.csv が増える
-GROUP_KEYS = ["type", "cast", "device"]
+GROUP_KEYS = ["type", "cast", "device", "retry"]
+
+# CCK/DSSS で使われる速度（Mbps）。これ以外の速度は OFDM として計算する
+# （ChannelFlags の "Dynamic_CCK_OFDM" に "CCK" の文字が含まれるため、文字列では判定しない）
+CCK_RATES = {1.0, 2.0, 5.5, 11.0}
 
 # HT(802.11n)で、1空間ストリーム・1シンボルあたりに運べるデータビット数（MCS 0〜7）
 # 規格（IEEE 802.11-2020 19章）の表の値。20MHz と 40MHz で違う
@@ -99,7 +103,7 @@ def airtime_ht(frame_len, mcs, bw40, short_gi):
   return preamble + data_time + 6
 
 
-def calc_airtime(frame_len, rate, chflags, short_preamble, mcs, bw40, short_gi):
+def calc_airtime(frame_len, rate, short_preamble, mcs, bw40, short_gi):
   """フレームの方式を見分けて、上の3つの計算のどれかを呼ぶ。計算できなければ None"""
   if frame_len is None:
     return None
@@ -108,11 +112,10 @@ def calc_airtime(frame_len, rate, chflags, short_preamble, mcs, bw40, short_gi):
     return airtime_ht(frame_len, mcs, bw40, short_gi)
   if rate is None:
     return None
-  if "CCK" in chflags:
+  # 速度で方式を見分ける。1/2/5.5/11 Mbps は CCK、それ以外（6〜54 Mbps）は OFDM
+  if rate in CCK_RATES:
     return airtime_cck(frame_len, rate, short_preamble)
-  if "OFDM" in chflags:
-    return airtime_ofdm(frame_len, rate)
-  return None  # 上のどれでもない方式は、計算の対象外
+  return airtime_ofdm(frame_len, rate)
 
 
 # ============================================================
@@ -204,7 +207,8 @@ def analyze_file(path, devices):
         "fcs_added": fcs_added, # Trueなら、FCSの4バイトを計算で足した
         "type": d.type,         # 種別: 0=管理, 1=制御, 2=データ
         "subtype": d.subtype,   # サブ種別（例: 管理の8=Beacon）
-        "src": d.addr2,         # 送信元MACアドレス（ACKなど制御フレームではNoneのことがある）
+        "retry": bool(d.FCfield.retry),  # 再送フレームなら True（Frame Control の Retry ビット）
+        "src": d.addr2,        # 送信元MACアドレス（ACKなど制御フレームではNoneのことがある）
         "dst": d.addr1,         # 宛先MACアドレス
         "cast": classify_cast(d.addr1),          # broadcast / multicast / unicast
         "device": device_name(d.addr2, devices), # 送信元の機器名（対応表から）
@@ -218,7 +222,7 @@ def analyze_file(path, devices):
         "mac_ts": r.get("mac_timestamp"),        # 機器の内部時計（マイクロ秒）。機器をまたぐ比較には使えない
         "chflags": chflags,                      # 変調方式（CCK、OFDM など）
         # 送信時間（マイクロ秒）。表にする前（ここ）で計算する
-        "airtime": calc_airtime(frame_len, rate, chflags, short_preamble, mcs, bw40, short_gi),
+        "airtime": calc_airtime(frame_len, rate, short_preamble, mcs, bw40, short_gi),
       })
 
   return pd.DataFrame(rows)
