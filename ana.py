@@ -1,17 +1,22 @@
 """無線LANキャプチャ(pcap/pcapng)から、フレームごとのエアタイムを計算して集計する。
 
+特定の実験や機器構成に依存しない、汎用の解析ツールとして作っている。
+実験ごとの比較や作図は、このプログラムが出したCSVを読む別のスクリプトで行う（experiments/ を参照）。
+
 使い方:
   python ana.py キャプチャのフォルダ [-o 出力フォルダ] [--devices 機器対応表.csv]
+                [--group-by 列名,列名,...] [--no-all]
 
 出力（すべて出力フォルダに保存）:
   <ファイル名>.csv        1フレーム1行の表（ファイルごと）
-  all.csv                 全ファイルの表を縦につないだもの（集計には使わない）
-  summary_type.csv        ファイル×type別の占有時間・占有率
-  summary_cast.csv        ファイル×宛先の種類（ブロードキャスト等）別
-  summary_device.csv      ファイル×送信元の機器別
-  summary_retry.csv       ファイル×再送かどうか別
-  summary_proto.csv       ファイル×中身のプロトコル別（ARP、mDNS など）
+  all.csv                 全ファイルの表を縦につないだもの（集計には使わない。--no-all で作らない）
+  summary_<列名>.csv      ファイル×切り口ごとの占有時間・占有率。切り口は --group-by で選ぶ
+                          既定: type, cast（宛先の種類）, device（送信元の機器）, retry, proto（プロトコル）
   beacon_capture.csv      ファイル×Beacon送信元ごとの取得率（取りこぼしの推定）
+
+エアタイムを計算できる方式:
+  CCK/DSSS、OFDM（802.11a/g）、HT（802.11n、MCS 0〜31）。RadioTapヘッダ付きのキャプチャが必要。
+  VHT（11ac）、HE（11ax）、RadioTap以外の形式（PPIなど）は計算できず、件数と内訳を表示して集計から外す。
 
 エアタイムの定義:
   フレーム1つの送信時間（プリアンブル＋ヘッダ＋データ）だけを数える。
@@ -24,7 +29,7 @@ import math  # 切り上げ(math.ceil)に使う標準ライブラリ
 from pathlib import Path  # フォルダやファイルのパスを扱う標準ライブラリ
 
 import pandas as pd  # 表（DataFrame）を扱うライブラリ。集計やCSV保存に使う
-from scapy.all import PcapReader, Dot11, RadioTap  # PcapReader: pcapを1パケットずつ読む / Dot11: Wi-Fiフレーム / RadioTap: 電波情報
+from scapy.all import PcapReader, Dot11, Dot11Beacon, RadioTap  # PcapReader: pcapを1パケットずつ読む / Dot11: Wi-Fiフレーム / Dot11Beacon: Beaconの本体 / RadioTap: 電波情報
 from scapy.all import ARP, EAPOL, ICMP, IP, IPv6, TCP, UDP  # データフレームの中身（プロトコル）の判定に使う
 
 
@@ -45,11 +50,11 @@ FREQ_5GHZ_START = 3000
 
 BROADCAST = "ff:ff:ff:ff:ff:ff"  # ブロードキャストの宛先アドレス
 
-# 集計の切り口。ここに列名を足すと、summary_<列名>.csv が増える
-GROUP_KEYS = ["type", "cast", "device", "retry", "proto"]
+# 集計の切り口の既定値。--group-by で変えられる。列名ごとに summary_<列名>.csv ができる
+DEFAULT_GROUP_KEYS = ["type", "cast", "device", "retry", "proto"]
 
-# Beaconの送信間隔（秒）。手順書の beacon_int 100TU = 100 × 1.024ミリ秒
-BEACON_INTERVAL_S = 0.1024
+# 1TU（Time Unit）の長さ（秒）。Beaconの送信間隔は TU 単位でBeaconの中に書かれている
+TU_S = 1024e-6
 
 # シーケンス番号は 0〜4095 で一周する（12ビット）
 SEQ_MODULO = 4096
@@ -188,7 +193,7 @@ def destination_address(d):
   ToDS / FromDS ビットで、どのアドレス欄が DA かが決まる:
     ToDS=0          → DA = addr1（AP→STA、または直接通信）
     ToDS=1, FromDS=0 → DA = addr3（STA→AP。addr1 は AP）
-    ToDS=1, FromDS=1 → DA = addr3（WDS。今の構成では出ないはず）
+    ToDS=1, FromDS=1 → DA = addr3（WDS/メッシュなどの4アドレス形式）
   管理・制御フレームは addr1 が宛先。
   """
   if d.type == 2 and d.FCfield.to_DS:
@@ -318,6 +323,9 @@ def analyze_file(path, devices):
       sc = getattr(d, "SC", None)
       seq = sc >> 4 if sc is not None else None
 
+      # Beaconなら、Beaconに書かれた送信間隔（TU）。Beacon以外は None
+      beacon_int = p[Dot11Beacon].beacon_interval if p.haslayer(Dot11Beacon) else None
+
       rows.append({
         "file": path.name,      # どのファイル由来か
         "time": float(p.time),  # 受信時刻（UNIX時刻・秒）。複数の機器をまたぐ時間比較にはこれを使う
@@ -334,6 +342,7 @@ def analyze_file(path, devices):
         "from_ds": bool(d.FCfield.from_DS), # True: AP→STA 方向（Distribution System から）
         "pm": bool(d.FCfield.pw_mgt),       # True: 送信元がこの後スリープに入る（省電力の通知）
         "seq": seq,             # シーケンス番号（0〜4095）。取りこぼしの推定に使う
+        "beacon_int_tu": beacon_int,  # Beaconの送信間隔（TU。1TU=1.024ミリ秒）。Beacon以外は None
         "src": d.addr2,        # 送信元MACアドレス（ACKなど制御フレームではNoneのことがある）
         "dst": d.addr1,         # この区間の受信者のMACアドレス（addr1）
         "da": da,               # 本当の宛先のMACアドレス（DA）
@@ -402,6 +411,7 @@ def beacon_capture(df):
     再送などで同じ番号が続いたものは1件として数える。番号は 0〜4095 で一周する。
     取得率 = 受信できた番号の数 ÷（受信できた番号の数 + 取りこぼし件数）
   方法2（送信間隔）: 最初と最後のBeaconの時刻差 ÷ Beacon間隔 + 1 を、送られたはずの件数とする。
+    Beacon間隔は、その送信元のBeaconに書かれた値（beacon_int_tu）の最頻値を使う。
     方法1と大きく食い違う時は、番号の付け方が想定と違う（ドライバの仕様など）可能性がある。
   """
   beacons = df[(df["type"] == 0) & (df["subtype"] == 8) & df["seq"].notna()]
@@ -416,13 +426,20 @@ def beacon_capture(df):
     lost = int((steps - 1).clip(lower=0).sum())  # 差が1なら取りこぼし0、差が3なら2件
     received = len(unique)
 
+    # Beaconに書かれた送信間隔（TU）。送信元ごとに、いちばん多い値を使う
+    intervals = g["beacon_int_tu"].dropna()
+    interval_tu = int(intervals.mode().iloc[0]) if not intervals.empty else None
     span = g["time"].iloc[-1] - g["time"].iloc[0]
-    expected = round(span / BEACON_INTERVAL_S) + 1
+    if interval_tu:
+      expected = round(span / (interval_tu * TU_S)) + 1
+    else:
+      expected = None  # 間隔が読めなければ、方法2は出さない
 
     rows.append({
       "file": df["file"].iloc[0],
       "src": src,
       "device": g["device"].iloc[0],
+      "beacon_int_tu": interval_tu,          # Beaconに書かれた送信間隔（TU）
       "beacons": len(g),                     # 受信したBeaconの件数（重複込み）
       "unique_seq": received,                # 重複を除いた件数
       "lost_by_seq": lost,                   # 番号の飛びから推定した取りこぼし件数
@@ -446,6 +463,11 @@ def parse_args():
   parser.add_argument("-o", "--output", default="out", help="CSVの保存先フォルダ（既定: out）")
   # 任意の引数。機器対応表（列: mac, name）。省略すると device 列はすべて unknown
   parser.add_argument("--devices", help="MACアドレスと機器名の対応表CSV（列: mac, name）")
+  # 任意の引数。集計の切り口をカンマ区切りで指定する。例: --group-by type,cast,subtype
+  parser.add_argument("--group-by", default=",".join(DEFAULT_GROUP_KEYS),
+                      help=f"集計の切り口（フレームの表の列名、カンマ区切り。既定: {','.join(DEFAULT_GROUP_KEYS)}）")
+  # 任意の指定。付けると all.csv（全ファイルの表をつないだもの）を作らない。大きなキャプチャ向け
+  parser.add_argument("--no-all", action="store_true", help="all.csv を作らない")
   return parser.parse_args()
 
 
@@ -456,6 +478,8 @@ def main():
   output_dir = Path(args.output)
   output_dir.mkdir(parents=True, exist_ok=True)  # 出力先が無ければ作る（あってもエラーにしない）
   devices = load_devices(args.devices)
+  # 集計の切り口のリスト。空白を除き、空の項目は無視する
+  group_keys = [k.strip() for k in args.group_by.split(",") if k.strip()]
 
   # 2. フォルダ内のキャプチャファイル（.pcapng と .pcap）を名前順に集める
   files = sorted(list(input_dir.glob("*.pcapng")) + list(input_dir.glob("*.pcap")))
@@ -464,41 +488,51 @@ def main():
     return
 
   # 3. ファイルごとに解析・集計し、CSVに保存する
-  frames = []                                  # 各ファイルの表（あとで all.csv にする）
-  summaries = {key: [] for key in GROUP_KEYS}  # 切り口ごとの集計表をためる
+  frames = []                                  # 各ファイルの表（あとで all.csv にする。--no-all なら使わない）
+  summaries = {key: [] for key in group_keys}  # 切り口ごとの集計表をためる
   captures = []                                # Beacon取得率の表をためる
+  analyzed = 0                                 # 解析できたファイルの数
   for path in files:
     print("解析中:", path.name)
     df = analyze_file(path, devices)
     if df.empty:
       print("  Wi-Fiフレームがありません。飛ばします")
       continue
+    # 指定された切り口が表に無い列なら、ここで止める（列名の打ち間違いなど）
+    unknown = [k for k in group_keys if k not in df.columns]
+    if unknown:
+      print("集計の切り口に、表に無い列名があります:", ", ".join(unknown))
+      print("使える列名:", ", ".join(df.columns))
+      return
+    analyzed += 1
     df.to_csv(output_dir / (path.stem + ".csv"), index=False)
     report_missing(df)
     # 保存長が元の長さより短いフレーム（tshark -s などで切り詰められたもの）の件数
     truncated = int((df["caplen"] < df["wirelen"]).sum())
     if truncated:
       print(f"  切り詰められたフレーム: {truncated}件（エアタイムは元の長さで計算しています）")
-    # WDS（ToDS=1 かつ FromDS=1）は今の構成では出ないはず。出たら件数を表示する
+    # WDS/メッシュなどの4アドレス形式（ToDS=1 かつ FromDS=1）は、通常のAP構成では少ないので件数を表示する
     wds = int((df["to_ds"] & df["from_ds"]).sum())
     if wds:
       print(f"  WDS（ToDS=1, FromDS=1）のフレーム: {wds}件")
     captures.append(beacon_capture(df))
     # 集計はファイルごとに行う（同じフレームを別のファイルで二重に数えないため）
-    for key in GROUP_KEYS:
+    for key in group_keys:
       summaries[key].append(summarize(df, key))
-    frames.append(df)
+    if not args.no_all:
+      frames.append(df)  # all.csv を作る時だけ、表をメモリに残す
 
   # 全ファイルが空だった場合は、ここで終わる
-  if not frames:
+  if analyzed == 0:
     print("解析できるファイルがありませんでした")
     return
 
   # 4. 全フレームの表（確認用。複数ファイルの合計を出す用途には使わない）
-  pd.concat(frames, ignore_index=True).to_csv(output_dir / "all.csv", index=False)
+  if not args.no_all:
+    pd.concat(frames, ignore_index=True).to_csv(output_dir / "all.csv", index=False)
 
   # 5. 切り口ごとに、全ファイル分の集計表を1つのCSVにまとめる
-  for key in GROUP_KEYS:
+  for key in group_keys:
     pd.concat(summaries[key], ignore_index=True).to_csv(output_dir / f"summary_{key}.csv", index=False)
 
   # 6. Beaconの取得率（ファイル×送信元）

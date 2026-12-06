@@ -2,22 +2,36 @@
 
 ## 目的
 
-モニターモードで取得したpcapngファイルから、フレームごとのエアタイムを計算し、分類ごとに占有時間と占有率を集計する。
+モニターモードで取得したpcap/pcapngファイルから、フレームごとのエアタイムを計算し、分類ごとに占有時間と占有率を集計する。
+
+`ana.py` は特定の実験や機器構成に依存しない汎用のツールとして作る。実験ごとの比較や作図は、`ana.py` が出したCSVを読む別のスクリプト（`experiments/`）で行う。
 
 ## 現在できること
 
 - フォルダ内のpcap/pcapngを順に読み込み、Wi-Fi(802.11)フレームを1行1フレームの表にしてCSVに保存する
 - RadioTapから速度、MCS、信号強度、周波数などを取り出す
 - フレームごとのエアタイムを、IEEE 802.11の式で計算する
-  - 対応方式: CCK/DSSS（1〜11Mbps）、ERP-OFDM（6〜54Mbps）、HT-mixed（802.11n、MCS 0〜31）
   - FCSがキャプチャに含まれていなければ、4バイトを足して計算する
+  - 保存長が切り詰められていても（tshark -s など）、元の長さ（wirelen）で計算する
   - ショートプリアンブル、ショートGI、40MHz幅に対応
   - 信号拡張（6µs）は2.4GHz帯のOFDM系だけに足す（周波数で判定）
-- 再送（retry）、受信時のFCSエラー（bad_fcs）、HTの誤り訂正方式（fec）とSTBC（stbc）を列として記録する
-- 宛先を broadcast / multicast / unicast に分類する
+- 再送（retry）、受信時のFCSエラー（bad_fcs）、省電力ビット（pm）、シーケンス番号（seq）、HTの誤り訂正方式（fec）とSTBC（stbc）を列として記録する
+- 宛先を、本当の宛先（DA）で broadcast / multicast / unicast に分類する
+- 中身のプロトコル（ARP、mDNS、DHCP、IGMP、TCP など）を判定する
 - 送信元を、機器対応表をもとに機器名（対応表に無ければ external）に分類する
-- ファイルごとに、type別、宛先の種類別、機器別の占有時間と占有率を集計する
+- ファイルごとに、指定した切り口（既定は type、宛先の種類、機器、再送、プロトコル）で占有時間と占有率を集計する
+- Beaconの送信元ごとに、モニターの取得率を推定する（シーケンス番号と、Beaconに書かれた送信間隔から）
 - エアタイムを計算できないフレームがあれば、件数と内訳を表示する
+
+### エアタイムを計算できる方式
+
+| 方式 | 対応 |
+|---|---|
+| CCK/DSSS（1、2、5.5、11Mbps） | 対応 |
+| OFDM（802.11a/g、6〜54Mbps） | 対応 |
+| HT（802.11n、MCS 0〜31） | 対応（LDPC、STBC の補正は未対応） |
+| VHT（802.11ac）、HE（802.11ax） | 未対応。件数を表示して集計から外す |
+| RadioTap 以外の形式（PPI など） | 未対応 |
 
 ### エアタイムの定義
 
@@ -31,7 +45,7 @@
 - 時間窓（1秒ごとなど）の占有率の推移
 - VHT(802.11ac)/HE(802.11ax)のエアタイム計算
 - A-MPDU（集約フレーム）の扱い
-- HTのLDPC（TAILなし）とSTBC（シンボル数を偶数に切り上げ）の計算補正（HTユニキャストが取れてから行う）
+- HTのLDPC（TAILなし）とSTBC（シンボル数を偶数に切り上げ）の計算補正
 
 ## 使用ツール
 
@@ -53,9 +67,14 @@ pip install -r requirements.txt
 python ana.py キャプチャのフォルダ -o 出力フォルダ --devices devices.csv
 ```
 
-- `-o` を省略すると `out` に保存する。
-- `--devices` を省略すると、機器名はすべて unknown になる。
-- 機器対応表は `devices.example.csv` をコピーして `devices.csv` を作り、自分の機器のMACアドレスと名前を書く。
+| オプション | 内容 |
+|---|---|
+| `-o 出力フォルダ` | CSVの保存先。省略すると `out` |
+| `--devices 対応表.csv` | MACアドレスと機器名の対応表（列: mac, name）。省略すると機器名はすべて unknown |
+| `--group-by 列名,列名,...` | 集計の切り口。フレームの表の列名ならどれでもよい（例: `--group-by cast,subtype,rate`）。既定は `type,cast,device,retry,proto` |
+| `--no-all` | `all.csv` を作らない（大きなキャプチャでメモリとディスクを節約する） |
+
+機器対応表は `devices.example.csv` をコピーして `devices.csv` を作り、自分の機器のMACアドレスと名前を書く。
 
 ### 出力
 
@@ -63,12 +82,8 @@ python ana.py キャプチャのフォルダ -o 出力フォルダ --devices dev
 |---|---|
 | `<ファイル名>.csv` | 1フレーム1行の表（ファイルごと） |
 | `all.csv` | 全ファイルの表を縦につないだもの（確認用。合計の計算には使わない） |
-| `summary_type.csv` | ファイル×type別の占有時間・占有率 |
-| `summary_cast.csv` | ファイル×宛先の種類別 |
-| `summary_device.csv` | ファイル×送信元の機器別 |
-| `summary_retry.csv` | ファイル×再送かどうか別 |
-| `summary_proto.csv` | ファイル×中身のプロトコル別（ARP、mDNS、IGMP など） |
-| `beacon_capture.csv` | ファイル×Beacon送信元ごとの取得率（シーケンス番号と送信間隔から推定） |
+| `summary_<列名>.csv` | ファイル×切り口ごとの占有時間・占有率（`--group-by` で指定した列ごとに1つ） |
+| `beacon_capture.csv` | ファイル×Beacon送信元ごとの取得率 |
 
 宛先の分類（`cast`）は本当の宛先（DA。STA→APのデータフレームでは addr3）で行う。この区間の受信者（addr1）での分類は `rx_cast` に残す。
 
@@ -76,12 +91,18 @@ python ana.py キャプチャのフォルダ -o 出力フォルダ --devices dev
 
 ## 入力の前提
 
-- モニターモードで取得したpcapngファイル（RadioTap付き）
-- 取得条件 : 基準チャンネル１、ラズパイ４台
+- モニターモードで取得したpcap/pcapngファイル（RadioTap付き）
+
+## 実験ごとの解析
+
+| フォルダ | 内容 |
+|---|---|
+| `experiments/2026-11_bcast/` | 2026年11月のブロードキャスト実験（file / idle / loop × ch1〜4 × 2日）の集計 |
 
 ## ファイル構成
 
-- `ana.py`: 解析プログラム
+- `ana.py`: 解析プログラム（汎用）
+- `experiments/`: 実験ごとの集計スクリプト
 - `requirements.txt`: 必要なライブラリ
 - `devices.example.csv`: 機器対応表のひな形
 - `README.md`: このファイル
