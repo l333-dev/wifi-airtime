@@ -30,7 +30,13 @@ from scapy.all import PcapReader, Dot11, RadioTap  # PcapReader: pcapを1パケ�
 # RadioTapの Flags の各ビットの意味（IEEE/radiotapの定義）
 FLAG_SHORT_PREAMBLE = 0x02  # このビットが立っていれば、ショートプリアンブルで送られている
 FLAG_FCS = 0x10             # このビットが立っていれば、キャプチャデータの末尾にFCSが入っている
+FLAG_BAD_FCS = 0x40         # このビットが立っていれば、受信時にFCSが合わなかった（壊れたフレーム）
 FCS_LEN = 4                 # FCS（誤り検出用の符号）の長さ（バイト）
+
+# 信号拡張（Signal Extension）。2.4GHz帯のOFDM系（ERP-OFDM、HT）だけ、フレームの最後に6マイクロ秒付く
+# 5GHz帯では付かない。周波数がこの値（MHz）未満なら2.4GHz帯とみなす
+SIGNAL_EXTENSION_US = 6
+FREQ_5GHZ_START = 3000
 
 BROADCAST = "ff:ff:ff:ff:ff:ff"  # ブロードキャストの宛先アドレス
 
@@ -65,22 +71,37 @@ def airtime_cck(frame_len, rate, short_preamble):
   return header + math.ceil(frame_len * 8 / rate)
 
 
-def airtime_ofdm(frame_len, rate):
-  """ERP-OFDM（6〜54 Mbps。2.4GHzの802.11g）の送信時間"""
+def signal_extension(freq):
+  """信号拡張の長さ（マイクロ秒）を返す。2.4GHz帯なら6、5GHz帯なら0
+
+  freq: 周波数（MHz）。分からない（None）時は、この研究の前提の2.4GHz帯とみなす
+  """
+  if freq is not None and freq >= FREQ_5GHZ_START:
+    return 0
+  return SIGNAL_EXTENSION_US
+
+
+def airtime_ofdm(frame_len, rate, freq):
+  """OFDM（6〜54 Mbps。2.4GHzのERP-OFDM＝802.11g、5GHzの802.11a）の送信時間"""
   # 1シンボル（4マイクロ秒）で運べるビット数。6Mbps→24、24Mbps→96
   bits_per_symbol = rate * 4
   # 送るビット数 = SERVICE(16) + データ(8×長さ) + TAIL(6)。必要なシンボル数は切り上げ
   n_sym = math.ceil((16 + 8 * frame_len + 6) / bits_per_symbol)
-  # 20(プリアンブル+SIGNAL) + シンボル数×4 + 6(2.4GHzの信号拡張)
-  return 20 + n_sym * 4 + 6
+  # 20(プリアンブル+SIGNAL) + シンボル数×4 + 信号拡張（2.4GHzのみ6）
+  return 20 + n_sym * 4 + signal_extension(freq)
 
 
-def airtime_ht(frame_len, mcs, bw40, short_gi):
+def airtime_ht(frame_len, mcs, bw40, short_gi, freq):
   """HT-mixed（802.11n）の送信時間。MCS 0〜31 に対応。範囲外なら None
 
   mcs: MCS番号。0〜7 は1ストリーム、8〜15 は2ストリーム…
   bw40: Trueなら40MHz幅、Falseなら20MHz幅
   short_gi: Trueならショートガードインターバル（1シンボル3.6マイクロ秒）
+  freq: 周波数（MHz）。信号拡張を足すかどうかの判定に使う
+
+  まだ補正していない点（HTユニキャストが実際に取れてから対応する）:
+    - LDPC（fec列が1）のフレームは TAIL(6ビット) が無いが、ここでは足している
+    - STBC（stbc列が1以上）のフレームはシンボル数を偶数に切り上げるが、ここではしていない
   """
   if mcs is None or not 0 <= mcs <= 31:
     return None
@@ -99,23 +120,24 @@ def airtime_ht(frame_len, mcs, bw40, short_gi):
   else:
     data_time = n_sym * 4
 
-  # 最後に2.4GHzの信号拡張(6)を足す
-  return preamble + data_time + 6
+  # 最後に信号拡張（2.4GHzのみ6）を足す
+  return preamble + data_time + signal_extension(freq)
 
 
-def calc_airtime(frame_len, rate, short_preamble, mcs, bw40, short_gi):
+def calc_airtime(frame_len, rate, short_preamble, mcs, bw40, short_gi, freq):
   """フレームの方式を見分けて、上の3つの計算のどれかを呼ぶ。計算できなければ None"""
   if frame_len is None:
     return None
   # MCS番号があれば HT（rate は入っていない）
   if mcs is not None:
-    return airtime_ht(frame_len, mcs, bw40, short_gi)
+    return airtime_ht(frame_len, mcs, bw40, short_gi, freq)
   if rate is None:
     return None
   # 速度で方式を見分ける。1/2/5.5/11 Mbps は CCK、それ以外（6〜54 Mbps）は OFDM
+  # CCK は信号拡張が無いので freq を渡さない
   if rate in CCK_RATES:
     return airtime_cck(frame_len, rate, short_preamble)
-  return airtime_ofdm(frame_len, rate)
+  return airtime_ofdm(frame_len, rate, freq)
 
 
 # ============================================================
@@ -183,6 +205,7 @@ def analyze_file(path, devices):
       # Flags を数値にする（無ければ0）。各ビットの意味は上の設定値を参照
       flags = int(r.get("Flags") or 0)
       short_preamble = bool(flags & FLAG_SHORT_PREAMBLE)
+      bad_fcs = bool(flags & FLAG_BAD_FCS)
 
       # 802.11フレームの長さ = 全体 - RadioTapヘッダ
       frame_len = len(p) - r.get("len", 0)
@@ -195,8 +218,11 @@ def analyze_file(path, devices):
       mcs = r.get("MCS_index")
       bw40 = r.get("MCS_bandwidth") == 1   # 0=20MHz, 1=40MHz
       short_gi = r.get("guard_interval") == 1  # 0=ロングGI, 1=ショートGI
+      fec = r.get("FEC_type")        # 誤り訂正の方式: 0=BCC, 1=LDPC（HTでなければ None）
+      stbc = r.get("STBC_streams")   # STBCのストリーム数: 0=STBCなし（HTでなければ None）
 
       rate = r.get("Rate")
+      freq = r.get("ChannelFrequency")
       chflags = str(r.get("ChannelFlags"))
 
       rows.append({
@@ -205,6 +231,7 @@ def analyze_file(path, devices):
         "len": len(p),          # パケット全体の長さ（バイト）。RadioTapヘッダを含む
         "frame_len": frame_len, # 送信された802.11フレームの長さ（FCS込み）
         "fcs_added": fcs_added, # Trueなら、FCSの4バイトを計算で足した
+        "bad_fcs": bad_fcs,     # Trueなら、受信時にFCSが合わなかった（壊れたフレーム）
         "type": d.type,         # 種別: 0=管理, 1=制御, 2=データ
         "subtype": d.subtype,   # サブ種別（例: 管理の8=Beacon）
         "retry": bool(d.FCfield.retry),  # 再送フレームなら True（Frame Control の Retry ビット）
@@ -216,13 +243,15 @@ def analyze_file(path, devices):
         "mcs": mcs,                              # HTのMCS番号。HTでなければ None
         "bw40": bw40,                            # HTで40MHz幅なら True
         "short_gi": short_gi,                    # HTでショートGIなら True
+        "fec": fec,                              # HTの誤り訂正: 0=BCC, 1=LDPC（計算はまだBCC前提）
+        "stbc": stbc,                            # HTのSTBC: 0=なし（計算はまだSTBCなし前提）
         "short_preamble": short_preamble,        # CCKでショートプリアンブルなら True
-        "freq": r.get("ChannelFrequency"),       # 周波数（MHz）。2412ならチャネル1
+        "freq": freq,                            # 周波数（MHz）。2412ならチャネル1
         "rssi": r.get("dBm_AntSignal"),          # 受信信号強度（dBm）。0に近いほど強い
         "mac_ts": r.get("mac_timestamp"),        # 機器の内部時計（マイクロ秒）。機器をまたぐ比較には使えない
         "chflags": chflags,                      # 変調方式（CCK、OFDM など）
         # 送信時間（マイクロ秒）。表にする前（ここ）で計算する
-        "airtime": calc_airtime(frame_len, rate, short_preamble, mcs, bw40, short_gi),
+        "airtime": calc_airtime(frame_len, rate, short_preamble, mcs, bw40, short_gi, freq),
       })
 
   return pd.DataFrame(rows)
