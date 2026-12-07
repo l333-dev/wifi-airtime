@@ -11,6 +11,8 @@ ana.py は汎用のツールなので、この実験だけの決まり（ファ�
 
 エアタイムは、A-MPDU をまとまり単位で計算した airtime_ampdu 列（ana.py の group_ampdu）を使う。
 表1だけ、比較のために1行ずつ計算した airtime 列（補正前）の占有率も並べる。
+表7（補足）は、記録されていない応答フレームの推定（ana.py の airtime_resp_est）。
+値は上限値（応答が必ず返ったと仮定）で、表1〜6 の占有率には足していない。
 """
 
 import argparse
@@ -143,6 +145,30 @@ def own_frame_kinds(frames, path):
   return table
 
 
+def response_upper(frames, path):
+  """表7（補足）: 記録されていない応答フレームの推定エアタイムの占有率（%）。上限値（応答が必ず返ったと仮定）
+
+  ana.py の airtime_resp_est 列を、応答を求めた送信の送信元（device）で分ける。
+    own_block_ack_upper: 自分の機器が送った A-MPDU への Block Ack
+    own_ack_upper:       自分の機器がまとめずに送ったユニキャストのデータへの ACK
+    own_total_upper:     上の2つの合計
+    external_upper:      外部の機器の送信への応答
+  受信に失敗して応答が返らなかった送信の分も数えるので、実際の値はこれ以下になる。表1〜6 には足していない。
+  """
+  d = frames
+  dur = d["time"].max() - d["time"].min()
+  e = d[d["airtime_resp_est"].notna()]
+  own = ~e["device"].isin(NOT_OWN)
+  ampdu = e["ampdu_id"].notna()
+  return {
+    "file": path.name,
+    "own_block_ack_upper": pct(e.loc[own & ampdu, "airtime_resp_est"].sum(), dur),
+    "own_ack_upper": pct(e.loc[own & ~ampdu, "airtime_resp_est"].sum(), dur),
+    "own_total_upper": pct(e.loc[own, "airtime_resp_est"].sum(), dur),
+    "external_upper": pct(e.loc[e["device"] == "external", "airtime_resp_est"].sum(), dur),
+  }
+
+
 def power_save(frames, path):
   """表5: 自分の機器ごとの Null Data の件数と、PM=1（この後スリープに入る通知）の件数"""
   d = frames
@@ -176,14 +202,15 @@ def main():
 
   # 表2〜5（主なチャネルのファイルを1つずつ読む）
   usecols = ["file", "time", "type", "subtype", "cast", "device", AIR, "retry", "retx",
-             "proto", "pm", "beacon_int_tu"]
-  t2, t3, t4, t5 = [], [], [], []
+             "proto", "pm", "beacon_int_tu", "airtime_resp_est", "ampdu_id"]
+  t2, t3, t4, t5, t7 = [], [], [], [], []
   for path in sorted(out_dir.glob(f"*_{MAIN_CH}_*.csv")):
     frames = pd.read_csv(path, usecols=usecols, low_memory=False, **READ_CSV)
     t2.append(own_breakdown(frames, path))
     t3.append(group_frames_after_beacon(frames, path))
     t4.append(own_frame_kinds(frames, path))
     t5.extend(power_save(frames, path))
+    t7.append(response_upper(frames, path))
 
   t2 = pd.DataFrame(t2).round(3)
   t3 = pd.DataFrame(t3).round(1)
@@ -203,6 +230,12 @@ def main():
   t6 = (t6 * 100).round(1)
   t6.to_csv(report_dir / "6_ap_beacon_capture.csv")
   print("\n== 表6: APのBeacon取得率（%、シーケンス番号から）\n", t6)
+  # 表7（補足）: 記録されていない応答フレームの推定（上限値）
+  t7 = pd.DataFrame(t7).round(3)
+  t7.to_csv(report_dir / "7_response_est_upper.csv", index=False)
+  print(f"\n== 表7（補足）: {MAIN_CH} の記録されていない応答フレームの推定（%）"
+        "\n   上限値（応答が必ず返ったと仮定）。表1〜6 の占有率には足していない\n", t7.to_string(index=False))
+
   print("\n表4（フレームの種類別）は", report_dir / "4_own_frame_kinds.csv", "を見てください")
 
 

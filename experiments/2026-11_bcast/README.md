@@ -23,6 +23,7 @@ python experiments/2026-11_bcast/report.py out
 | `4_own_frame_kinds.csv` | ch1 の自分の機器のフレームを、種類×宛先×プロトコルで数えたもの |
 | `5_power_save.csv` | 自分の機器ごとの Null Data と PM=1 の件数 |
 | `6_ap_beacon_capture.csv` | AP の Beacon 取得率 |
+| `7_response_est_upper.csv` | 補足。ch1 の記録されていない応答フレーム（Block Ack、ACK）の推定エアタイム（ana.py の `airtime_resp_est`）。上限値（応答が必ず返ったと仮定）。表1〜6 の占有率には足していない |
 
 ## エアタイムの列
 
