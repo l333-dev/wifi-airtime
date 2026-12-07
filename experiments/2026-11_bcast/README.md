@@ -17,12 +17,16 @@ python experiments/2026-11_bcast/report.py out
 
 | ファイル | 内容 |
 |---|---|
-| `1_total_occupancy.csv` | 全送信元の合計の占有率（条件×チャネル×日） |
+| `1_total_occupancy.csv` | 全送信元の合計の占有率（条件×チャネル×日）。`<日>` は airtime_ampdu、`<日>_raw` は airtime（A-MPDU 補正前）から |
 | `2_own_breakdown.csv` | ch1 の自分の機器だけの占有率（宛先の種類、AP の Beacon、再送、外部） |
 | `3_group_after_beacon.csv` | AP のグループ宛てデータが Beacon の何ミリ秒後に出たか（省電力・DTIM の確認） |
 | `4_own_frame_kinds.csv` | ch1 の自分の機器のフレームを、種類×宛先×プロトコルで数えたもの |
 | `5_power_save.csv` | 自分の機器ごとの Null Data と PM=1 の件数 |
 | `6_ap_beacon_capture.csv` | AP の Beacon 取得率 |
+
+## エアタイムの列
+
+表はすべて、A-MPDU をまとまり単位で計算した `airtime_ampdu` 列（ana.py）を使う。1行ずつ計算した `airtime` 列は A-MPDU のプリアンブルを重ねて数えるため、大きめになる。比較のため、表1にだけ `airtime` の値（`_raw`）を並べる。
 
 ## 自分の機器の数え方
 

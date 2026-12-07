@@ -8,6 +8,9 @@ ana.py は汎用のツールなので、この実験だけの決まり（ファ�
   python experiments/2026-11_bcast/report.py out          # この実験の表を作る
 
 出力: <出力フォルダ>/report/ に CSV を保存し、画面にも表示する。
+
+エアタイムは、A-MPDU をまとまり単位で計算した airtime_ampdu 列（ana.py の group_ampdu）を使う。
+表1だけ、比較のために1行ずつ計算した airtime 列（補正前）の占有率も並べる。
 """
 
 import argparse
@@ -33,6 +36,9 @@ AP_NAME = "AP_Pi3"
 
 # 主な評価に使うチャネル（実験機器がいるチャネル）
 MAIN_CH = "ch1"
+
+# 表に使うエアタイムの列。airtime_ampdu は A-MPDU のプリアンブルを1回だけ数えた値（ana.py の group_ampdu）
+AIR = "airtime_ampdu"
 
 # 管理・データフレームの (type, subtype) の名前（表を読みやすくするため）
 FRAME_NAMES = {
@@ -60,9 +66,15 @@ def pct(airtime_us, duration_s):
 # ============================================================
 
 def total_occupancy(out_dir):
-  """表1: 全送信元の合計の占有率（%）。条件×チャネル×日"""
+  """表1: 全送信元の合計の占有率（%）。条件×チャネル×日
+
+  列: <日>（airtime_ampdu から。主に使う値）と <日>_raw（airtime から。A-MPDU を補正する前の値）
+  """
   c = add_condition(pd.read_csv(out_dir / "summary_cast.csv"))
-  return (c.groupby(["cond", "ch", "day"])["occupancy"].sum() * 100).unstack("day").round(2)
+  g = c.groupby(["cond", "ch", "day"])[["occupancy_ampdu", "occupancy"]].sum() * 100
+  main = g["occupancy_ampdu"].unstack("day")
+  raw = g["occupancy"].unstack("day").add_suffix("_raw")
+  return pd.concat([main, raw], axis=1).round(2)
 
 
 def own_breakdown(frames, path):
@@ -73,13 +85,13 @@ def own_breakdown(frames, path):
   ap_beacon = own[(own["device"] == AP_NAME) & (own["type"] == 0) & (own["subtype"] == 8)]
   return {
     "file": path.name,
-    "own_total": pct(own["airtime"].sum(), dur),
-    "broadcast": pct(own.loc[own["cast"] == "broadcast", "airtime"].sum(), dur),
-    "multicast": pct(own.loc[own["cast"] == "multicast", "airtime"].sum(), dur),
-    "unicast": pct(own.loc[own["cast"] == "unicast", "airtime"].sum(), dur),
-    "ap_beacon": pct(ap_beacon["airtime"].sum(), dur),
-    "retry": pct(own.loc[own["retry"], "airtime"].sum(), dur),
-    "external": pct(d.loc[d["device"] == "external", "airtime"].sum(), dur),
+    "own_total": pct(own[AIR].sum(), dur),
+    "broadcast": pct(own.loc[own["cast"] == "broadcast", AIR].sum(), dur),
+    "multicast": pct(own.loc[own["cast"] == "multicast", AIR].sum(), dur),
+    "unicast": pct(own.loc[own["cast"] == "unicast", AIR].sum(), dur),
+    "ap_beacon": pct(ap_beacon[AIR].sum(), dur),
+    "retry": pct(own.loc[own["retry"], AIR].sum(), dur),
+    "external": pct(d.loc[d["device"] == "external", AIR].sum(), dur),
   }
 
 
@@ -115,7 +127,7 @@ def own_frame_kinds(frames, path):
   own = d[~d["device"].isin(NOT_OWN) & ~((d["type"] == 0) & (d["subtype"] == 8))]  # Beaconは表2で見る
   own = own.assign(kind=[FRAME_NAMES.get((t, s), f"{t}/{s}") for t, s in zip(own["type"], own["subtype"])])
   table = own.groupby(["device", "kind", "cast", "proto"], dropna=False).agg(
-    frames=("airtime", "size"), airtime_us=("airtime", "sum")).reset_index()
+    frames=(AIR, "size"), airtime_us=(AIR, "sum")).reset_index()
   table["occupancy_pct"] = pct(table["airtime_us"], dur)
   table.insert(0, "file", path.name)
   return table
@@ -153,7 +165,7 @@ def main():
   print("== 表1: 全送信元の合計の占有率（%）\n", t1)
 
   # 表2〜5（主なチャネルのファイルを1つずつ読む）
-  usecols = ["file", "time", "type", "subtype", "cast", "device", "airtime", "retry",
+  usecols = ["file", "time", "type", "subtype", "cast", "device", AIR, "retry",
              "proto", "pm", "beacon_int_tu"]
   t2, t3, t4, t5 = [], [], [], []
   for path in sorted(out_dir.glob(f"*_{MAIN_CH}_*.csv")):
