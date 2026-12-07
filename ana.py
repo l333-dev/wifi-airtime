@@ -24,6 +24,8 @@
   モニターが取りこぼしたフレームは数えられないので、値は下限の推定値になる。
 
   A-MPDU は、1行ごとの airtime 列とは別に、まとまりを1回の送信として計算した airtime_ampdu 列も出す（group_ampdu）。
+  A-MPDU の判定は、モニターのドライバ（rtl8xxxu）が2個目以降のサブフレームの RSSI を 0 にする性質に頼っている。
+  記録されなかった応答フレーム（Block Ack、ACK）の推定値は airtime_resp_est 列に出す（合計には足さない）。
 
 送信元（tx 列、device 列）:
   ACK と CTS には送信元アドレス（addr2）が無いので、直前のフレームから送信元を推定する（infer_tx）。
@@ -72,6 +74,16 @@ SEQ_MODULO = 4096
 SUBTYPE_RTS = 11  # RTS: 送信の予約を頼む
 SUBTYPE_CTS = 12  # CTS: 予約に応える（または自分で予約する CTS-to-self）
 SUBTYPE_ACK = 13  # ACK: ユニキャストを受け取ったことを返す
+SUBTYPE_BA = 9    # Block Ack: A-MPDU を受け取ったことを、まとめて返す
+
+# 応答フレームの長さ（バイト、FCS込み）。airtime_resp_est（estimate_response）に使う
+ACK_LEN = 14  # Frame Control(2) + Duration(2) + RA(6) + FCS(4)
+BA_LEN = 32   # 上の14 + TA(6) + BA Control(2) + 開始シーケンス番号(2) + ビットマップ(8)。Compressed Block Ack
+
+# 応答のレートが記録から決められない時に使う、規格の必須レート（Mbps）。
+# 応答は「応答を求めたフレームの速度以下で、いちばん速い必須レート」で送る（同じ変調方式の中で選ぶ）
+MANDATORY_CCK = [1.0, 2.0, 5.5, 11.0]
+MANDATORY_OFDM = [6.0, 12.0, 24.0]
 
 # retx 列（シーケンス番号から見た再送）で、同じ TA・RA・シーケンス番号のフレームを探す範囲（秒）
 # retry ビットを立てずに再送する機器があるため、ビットとは別に判定する（mark_retx を参照）
@@ -602,6 +614,98 @@ def analyze_file(path, devices, resp_gap=DEFAULT_RESP_GAP):
   df = mark_retx(df)
   # A-MPDU のまとまりを推定し、まとまり単位のエアタイムを計算する（ampdu_id, ampdu_pos, airtime_ampdu 列）
   df = group_ampdu(df)
+  # 記録されていない応答フレーム（Block Ack、ACK）のエアタイムを推定する（airtime_resp_est 列）
+  df = estimate_response(df)
+  return df
+
+
+def phy_rate(mcs, bw40, short_gi, rate):
+  """フレームの送信速度（Mbps）。HT は MCS から計算し、それ以外は rate 列の値。分からなければ NaN"""
+  if pd.notna(mcs):
+    bits = ht_bits_per_symbol(int(mcs), bool(bw40))
+    if bits is None:
+      return float("nan")
+    # short_gi は True/False のほか、空欄（NaN）のことがある。NaN は bool() すると True になるので == で比べる
+    sgi = short_gi == True  # noqa: E712
+    return bits / (3.6 if sgi else 4.0)
+  return float(rate) if pd.notna(rate) else float("nan")
+
+
+def fallback_response_rate(data_rate):
+  """記録から決められない時の応答のレート（Mbps）と、ショートプリアンブルかどうか
+
+  CCK の速度（1/2/5.5/11）なら CCK の必須レート、それ以外（OFDM、HT）は OFDM の必須レートから、
+  data_rate 以下でいちばん速いものを選ぶ。プリアンブルはロング（file_ch1_25 の応答はすべてロングだった）。
+  """
+  table = MANDATORY_CCK if data_rate in CCK_RATES else MANDATORY_OFDM
+  usable = [r for r in table if r <= data_rate + 1e-9]
+  return (usable[-1] if usable else table[0]), False
+
+
+def response_rate_map(df, rates):
+  """記録された応答（ACK/CTS）から、{(応答した機器, 応答を求めたフレームの速度): (レート, ショートプリアンブル)} を作る
+
+  infer_tx で送信元を推定できた ACK と、RTS に応えた CTS が対象（CTS-to-self は応答ではないので除く）。
+  応答を求めたフレームは、その直前の行。組み合わせごとに、いちばん多いレートを使う。
+  応答のレートの決め方は機器によって違う（file_ch1_25 では、39Mbps の HT に対して AP は 36Mbps、Pi は 24Mbps で応えた）
+  ので、機器ごとに分ける。
+  """
+  resp = ((df["type"] == 1) & df["subtype"].isin([SUBTYPE_ACK, SUBTYPE_CTS])
+          & df["tx_inferred"].eq(True) & (df["tx"] != df["dst"]) & df["rate"].notna())
+  prev_rate = rates.shift()
+  t = pd.DataFrame({"by": df.loc[resp, "tx"], "data_rate": prev_rate[resp].round(1),
+                    "rate": df.loc[resp, "rate"], "sp": df.loc[resp, "short_preamble"].eq(True)}).dropna()
+  if t.empty:
+    return {}
+  mode = t.groupby(["by", "data_rate"])[["rate", "sp"]].agg(lambda s: s.mode().iloc[0])
+  return {k: (float(v["rate"]), bool(v["sp"])) for k, v in mode.iterrows()}
+
+
+def estimate_response(df, max_gap=DEFAULT_RESP_GAP):
+  """記録されていない応答フレームのエアタイム（マイクロ秒）を推定し、airtime_resp_est 列を足す
+
+  モニターは応答フレームを記録できないことがある（file_ch1_25 では Block Ack が0件、まとめずに送った
+  ユニキャストのデータの ACK は 13.5% しか記録されていない）。記録されなかった応答は、どのエアタイムの列にも入らない。
+  そこで、応答を求めるフレームごとに、応答1回分の送信時間を推定する。合計に足すかどうかは使う側で決める。
+
+  対象と値:
+    A-MPDU（ampdu_id のあるまとまり）: 最後のサブフレームの行に、Block Ack（BA_LEN バイト）1回分
+    まとめずに送ったユニキャストのデータフレーム（type 2、宛先がユニキャスト）: ACK（ACK_LEN バイト）1回分
+    上のどちらかで、直後に応答（ACK か Block Ack）が記録されている: 0（その応答は記録された行のエアタイムに入っている）
+    それ以外のフレーム: 空欄
+  応答のレート: 応答する機器（宛先）と、このフレームの送信速度の組み合わせについて、ファイル内に記録された
+    ACK/CTS のいちばん多いレート（response_rate_map）。記録が無ければ規格の必須レート（fallback_response_rate）。
+  前提と限界: 応答が必ず返ったとみなす（受信に失敗して応答が無かった送信も数えるので、その分は大きめになる）。
+    SIFS（応答の前の待ち時間）は含まない。ユニキャストの管理フレーム（Action など）への ACK は対象外。
+  df は時刻順で、infer_tx と group_ampdu の後であること。
+  """
+  rates = pd.Series([phy_rate(m, b, g, r) for m, b, g, r in
+                     zip(df["mcs"], df["bw40"], df["short_gi"], df["rate"])], index=df.index)
+  rate_map = response_rate_map(df, rates)
+
+  # 直後に、このフレームへの応答が記録されているか
+  nxt = df.shift(-1)
+  near = (nxt["time"] - df["time"]) < max_gap
+  ack_next = (nxt["type"] == 1) & (nxt["subtype"] == SUBTYPE_ACK) & nxt["tx_inferred"].eq(True) & (nxt["dst"] == df["src"])
+  ba_next = (nxt["type"] == 1) & (nxt["subtype"] == SUBTYPE_BA) & (nxt["dst"] == df["src"]) & (nxt["src"] == df["dst"])
+  recorded = near & (ack_next | ba_next)
+
+  unicast = df["dst"].map(lambda a: isinstance(a, str) and classify_cast(a) == "unicast")
+  in_ampdu = df["ampdu_id"].notna()
+  last = in_ampdu & (df["ampdu_pos"] == df.groupby("ampdu_id")["ampdu_pos"].transform("max"))
+  single = (df["type"] == 2) & df["src"].notna() & unicast & ~in_ampdu
+
+  est = pd.Series(float("nan"), index=df.index)
+  for i in df.index[(last | single) & rates.notna()]:
+    if recorded[i]:
+      est[i] = 0.0
+      continue
+    key = (df.at[i, "dst"], round(rates[i], 1))
+    rate, sp = rate_map.get(key) or fallback_response_rate(rates[i])
+    size = BA_LEN if last[i] else ACK_LEN
+    freq = df.at[i, "freq"]
+    est[i] = calc_airtime(size, rate, sp, None, False, False, None if pd.isna(freq) else freq)
+  df["airtime_resp_est"] = est
   return df
 
 
