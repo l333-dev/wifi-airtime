@@ -63,3 +63,17 @@ def test_tid_separate_streams():
   df = pd.DataFrame([(0.0, A, B, 7, False, None), (0.1, A, B, 7, False, None)],
                     columns=["time", "src", "dst", "seq", "retry", "tid"])
   assert list(ana.mark_retx(df)["retx"]) == [False, True]
+
+
+def test_retry_or_retx_column():
+  # retry_or_retx は retry か retx のどちらかが True。retx のすぐ後ろに入る
+  out = run([(0.0, A, B, 100, False), (0.3, A, B, 100, False), (0.5, A, B, 101, True), (0.6, A, B, 102, False)])
+  assert list(out["retry_or_retx"]) == [False, True, True, False]
+  cols = list(out.columns)
+  assert cols[cols.index("retx") + 1] == "retry_or_retx"
+
+
+def test_default_group_keys():
+  # 既定の集計に retry と retry_or_retx の両方が入る（summary_retry.csv と summary_retry_or_retx.csv ができる）
+  assert "retry" in ana.DEFAULT_GROUP_KEYS
+  assert "retry_or_retx" in ana.DEFAULT_GROUP_KEYS

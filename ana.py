@@ -11,7 +11,8 @@
   <ファイル名>.csv        1フレーム1行の表（ファイルごと）
   all.csv                 全ファイルの表を縦につないだもの（集計には使わない。--no-all で作らない）
   summary_<列名>.csv      ファイル×切り口ごとの占有時間・占有率。切り口は --group-by で選ぶ
-                          既定: type, cast（宛先の種類）, device（送信元の機器）, retry, proto（プロトコル）
+                          既定: type, cast（宛先の種類）, device（送信元の機器）, retry, retry_or_retx（再送）,
+                                proto（プロトコル）
   beacon_capture.csv      ファイル×Beacon送信元ごとの取得率（取りこぼしの推定）
 
 エアタイムを計算できる方式:
@@ -62,7 +63,9 @@ FREQ_5GHZ_START = 3000
 BROADCAST = "ff:ff:ff:ff:ff:ff"  # ブロードキャストの宛先アドレス
 
 # 集計の切り口の既定値。--group-by で変えられる。列名ごとに summary_<列名>.csv ができる
-DEFAULT_GROUP_KEYS = ["type", "cast", "device", "retry", "proto"]
+# retry は Retry ビットだけ、retry_or_retx は Retry ビットか retx（シーケンス番号から見た再送）。
+# Retry ビットを立てずに再送する機器（この研究の AP）があるので、再送の量は retry_or_retx で見る
+DEFAULT_GROUP_KEYS = ["type", "cast", "device", "retry", "retry_or_retx", "proto"]
 
 # 1TU（Time Unit）の長さ（秒）。Beaconの送信間隔は TU 単位でBeaconの中に書かれている
 TU_S = 1024e-6
@@ -401,6 +404,7 @@ def mark_retx(df, window=RETX_WINDOW_S):
   """シーケンス番号から再送を見つけ、retx 列を retry 列のすぐ後ろに足す
 
   retx = True: 同じ TA（src）・RA（dst）・シーケンス番号のフレームが、直前 window 秒以内にある。
+  retx の後ろに retry_or_retx 列（retry か retx のどちらかが True）も足す。再送を漏れなく数える時に使う。
   シーケンス番号は QoS の TID ごとに別に数えられる（IEEE 802.11-2020 10.3.2.14）ので、
   QoS のフレームは TID ごと、QoS でないフレーム（管理、非 QoS Data）は TID の無い1つの流れとして比べる。
   tid 列が無い表では、TID を区別しない。
@@ -421,6 +425,7 @@ def mark_retx(df, window=RETX_WINDOW_S):
     prev_time = g["time"].groupby(useq).shift()
     retx.loc[g.index] = (g["time"] - prev_time) <= window
   df.insert(df.columns.get_loc("retry") + 1, "retx", retx)
+  df.insert(df.columns.get_loc("retx") + 1, "retry_or_retx", df["retry"].astype(bool) | retx)
   return df
 
 
