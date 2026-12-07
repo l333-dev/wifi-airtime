@@ -60,6 +60,8 @@ def test_two_subframes_short_gi_40mhz():
   for r in rows:
     r["bw40"] = True
     r["short_gi"] = True
+    # 入力の airtime 列も、40MHz・ショートGI で計算し直しておく（1行ずつの計算）
+    r["airtime"] = ana.calc_airtime(r["frame_len"], None, False, 7, True, True, 2412)
   out = run(rows)
   assert list(out["ampdu_pos"]) == [1, 2]
   # PSDU = 204 + 304 = 508 → (16 + 4064 + 6)/540 = 7.57 → 8 シンボル → 8×3.6 = 28.8 → 4µs 単位で 32µs
@@ -118,3 +120,24 @@ def test_non_ht_untouched():
   out = run(rows)
   assert out["ampdu_id"].isna().all()
   assert list(out["airtime_ampdu"]) == [1792, 1792]
+
+
+def test_head_subframe_lost():
+  # 先頭のサブフレーム（rssi が記録される行）を取りこぼすと、rssi = 0 の行から新しいまとまりが始まる
+  rows = three_subframes()[1:]
+  out = run(rows)
+  assert positions(out) == [1, 2]
+  assert list(out["rssi"]) == [0, 0]
+  # 残った rssi = 0 の行が1行だけなら、まとまりにならない
+  out = run(three_subframes()[2:])
+  assert positions(out) == [None]
+  assert out.loc[0, "airtime_ampdu"] == out.loc[0, "airtime"]
+
+
+def test_tsft_wrap_splits():
+  # TSFT が 32 ビットで一周すると差が大きく外れるので、そこでまとまりが切れる
+  rows = three_subframes()
+  base = 2**32 - 400
+  for r, t in zip(rows, [base, base + 317, 234]):  # 3個目で一周（base + 634 - 2^32 = 234）
+    r["mac_ts"] = t
+  assert positions(run(rows)) == [1, 2, None]

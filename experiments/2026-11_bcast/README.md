@@ -18,7 +18,7 @@ python experiments/2026-11_bcast/report.py out
 | ファイル | 内容 |
 |---|---|
 | `1_total_occupancy.csv` | 全送信元の合計の占有率（条件×チャネル×日）。`<日>` は airtime_ampdu、`<日>_raw` は airtime（A-MPDU 補正前）から |
-| `2_own_breakdown.csv` | ch1 の自分の機器だけの占有率（宛先の種類、AP の Beacon、再送、外部） |
+| `2_own_breakdown.csv` | ch1 の自分の機器だけの占有率（宛先の種類、AP の Beacon、再送、外部）。再送は `retry`（Retry ビットだけ）と `retry_or_retx`（Retry ビットか ana.py の `retx`）。AP は Retry ビットを立てずに再送するので、再送の量は `retry_or_retx` で見る |
 | `3_group_after_beacon.csv` | AP のグループ宛てデータが Beacon の何ミリ秒後に出たか（省電力・DTIM の確認） |
 | `4_own_frame_kinds.csv` | ch1 の自分の機器のフレームを、種類×宛先×プロトコルで数えたもの |
 | `5_power_save.csv` | 自分の機器ごとの Null Data と PM=1 の件数 |

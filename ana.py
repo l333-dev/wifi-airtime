@@ -40,7 +40,7 @@ import math  # 切り上げ(math.ceil)に使う標準ライブラリ
 from pathlib import Path  # フォルダやファイルのパスを扱う標準ライブラリ
 
 import pandas as pd  # 表（DataFrame）を扱うライブラリ。集計やCSV保存に使う
-from scapy.all import PcapReader, Dot11, Dot11Beacon, RadioTap  # PcapReader: pcapを1パケットずつ読む / Dot11: Wi-Fiフレーム / Dot11Beacon: Beaconの本体 / RadioTap: 電波情報
+from scapy.all import PcapReader, Dot11, Dot11Beacon, Dot11QoS, RadioTap  # Dot11QoS: QoS Control 欄（TID）/ PcapReader: pcapを1パケットずつ読む / Dot11: Wi-Fiフレーム / Dot11Beacon: Beaconの本体 / RadioTap: 電波情報
 from scapy.all import ARP, EAPOL, ICMP, IP, IPv6, TCP, UDP  # データフレームの中身（プロトコル）の判定に使う
 
 
@@ -121,9 +121,10 @@ AMPDU_DELIMITER = 4     # サブフレームの先頭に付くデリミタの長
 AMPDU_ALIGN = 4         # サブフレームは4バイト境界までパディングする（最後のサブフレームを除く）
 AMPDU_SEQ_WINDOW = 64   # 1つの A-MPDU に入るシーケンス番号の範囲（Block Ack のウィンドウ）
 # 2個目以降のサブフレームの TSFT は、1つ前のサブフレームの TSFT ＋ その送信時間 になる。
-# その「ずれ」の許容幅（マイクロ秒）。file_ch1_25 の RSSI=0 の 71,962 行では、ずれは 98% が ±6µs、
-# 71,868 行が ±12µs 以内で、12〜16µs は0行、16µs を超えるのは 94 行（取りこぼしや時計の飛び）だった。
-# この切れ目に合わせて 16µs（HT の4シンボル分）にする
+# その「ずれ」の許容幅（マイクロ秒）。file_ch1_25 で、直前と同じ TA・RA・MCS の RSSI=0 の 71,961 行では、
+# ずれは ±6µs 以内が 68,399 行（95.05%）、±12µs 以内が 71,800 行、12〜16µs が 68 行（すべて MCS 0・1538 バイトで
+# -12.31µs）、16µs を超えるのが 93 行（最小 18.71µs。間のサブフレームの取りこぼし）だった。
+# 続きとみなせる行の最大（12.31µs）と取りこぼし（18.71µs 以上）の間にある 16µs（HT の4シンボル分）にする
 AMPDU_TSFT_TOL_US = 16
 
 # 受信信号強度（rssi）が 0 の行は、実際の値ではなく「記録されていない」とみなす。
@@ -400,6 +401,9 @@ def mark_retx(df, window=RETX_WINDOW_S):
   """シーケンス番号から再送を見つけ、retx 列を retry 列のすぐ後ろに足す
 
   retx = True: 同じ TA（src）・RA（dst）・シーケンス番号のフレームが、直前 window 秒以内にある。
+  シーケンス番号は QoS の TID ごとに別に数えられる（IEEE 802.11-2020 10.3.2.14）ので、
+  QoS のフレームは TID ごと、QoS でないフレーム（管理、非 QoS Data）は TID の無い1つの流れとして比べる。
+  tid 列が無い表では、TID を区別しない。
   retry 列（Frame Control の Retry ビット）とは別の判定。retry ビットを立てずに、
   同じシーケンス番号を（MCS を下げるなどして）送り直す機器があるため。
   番号の一周（4096）は unwrap_seq で通し番号に直してから比べるので、
@@ -409,7 +413,9 @@ def mark_retx(df, window=RETX_WINDOW_S):
   """
   retx = pd.Series(False, index=df.index)
   has = df["seq"].notna() & df["src"].notna() & df["dst"].notna()
-  for _, g in df[has].groupby(["src", "dst"], sort=False):
+  # TID が空欄（QoS でない）のフレームは -1 という1つの流れにまとめる
+  tid = df["tid"].fillna(-1) if "tid" in df.columns else pd.Series(-1, index=df.index)
+  for _, g in df[has].groupby([df["src"], df["dst"], tid], sort=False):
     useq = unwrap_seq(g["seq"].astype(float))
     # 同じ通し番号のうち、1つ前に出た時刻
     prev_time = g["time"].groupby(useq).shift()
@@ -442,7 +448,10 @@ def group_ampdu(df, tol=AMPDU_TSFT_TOL_US):
     - シーケンス番号の差が 1〜63（Block Ack の再送で番号が飛ぶことがあるので、連続とは限らない）
     - TSFT の差が、1つ前のサブフレームの送信時間と tol マイクロ秒以内で一致する
       （サブフレームの TSFT は、そのサブフレームが始まった時刻を指すため）
-  先頭のサブフレームは rssi が記録されている行になる。
+  先頭のサブフレームは、ふつうは rssi が記録されている行になる。ただし先頭（や途中）のサブフレームを
+  モニターが取りこぼすと、rssi が 0 の行から新しいまとまりが始まる（ampdu_pos = 1 でも rssi が 0）。
+  残った rssi = 0 の行が1行だけなら、まとまりにならず単独のフレームとして扱う。
+  TSFT が 32 ビットで一周する所や、TSFT の系列が入れ替わる所は、ずれが大きくなるので、そこでまとまりが切れる。
   rssi が全部のサブフレームに記録されるモニターでは、まとまりは見つからない（airtime_ampdu = airtime になる）。
 
   足す列:
@@ -557,6 +566,9 @@ def analyze_file(path, devices, resp_gap=DEFAULT_RESP_GAP):
       sc = getattr(d, "SC", None)
       seq = sc >> 4 if sc is not None else None
 
+      # QoS Data / QoS Null の TID（0〜15）。シーケンス番号は TID ごとに別に数えられる。QoS でなければ None
+      tid = p[Dot11QoS].TID if p.haslayer(Dot11QoS) else None
+
       # Beaconなら、Beaconに書かれた送信間隔（TU）。Beacon以外は None
       beacon_int = p[Dot11Beacon].beacon_interval if p.haslayer(Dot11Beacon) else None
 
@@ -576,6 +588,7 @@ def analyze_file(path, devices, resp_gap=DEFAULT_RESP_GAP):
         "from_ds": bool(d.FCfield.from_DS), # True: AP→STA 方向（Distribution System から）
         "pm": bool(d.FCfield.pw_mgt),       # True: 送信元がこの後スリープに入る（省電力の通知）
         "seq": seq,             # シーケンス番号（0〜4095）。取りこぼしの推定に使う
+        "tid": tid,             # QoS の TID（0〜15）。QoS でないフレームは空欄
         # Duration/ID 欄の値（そのまま）。多くのフレームでは NAV（この後、媒体を予約する時間、マイクロ秒）。
         # ただし PS-Poll（制御 subtype 10）では AID（アソシエーション番号）が入る。最上位ビットが1の値も時間ではない
         "duration_id": d.ID,
@@ -615,7 +628,7 @@ def analyze_file(path, devices, resp_gap=DEFAULT_RESP_GAP):
   # A-MPDU のまとまりを推定し、まとまり単位のエアタイムを計算する（ampdu_id, ampdu_pos, airtime_ampdu 列）
   df = group_ampdu(df)
   # 記録されていない応答フレーム（Block Ack、ACK）のエアタイムを推定する（airtime_resp_est 列）
-  df = estimate_response(df)
+  df = estimate_response(df, resp_gap)
   return df
 
 

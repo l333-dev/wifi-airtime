@@ -40,6 +40,10 @@ MAIN_CH = "ch1"
 # 表に使うエアタイムの列。airtime_ampdu は A-MPDU のプリアンブルを1回だけ数えた値（ana.py の group_ampdu）
 AIR = "airtime_ampdu"
 
+# ana.py の CSV を読む時の指定。proto 列の "null"（Null Data）などを、pandas が欠損値（NaN）に変えないようにする。
+# 空欄だけを欠損値とみなす
+READ_CSV = {"keep_default_na": False, "na_values": [""]}
+
 # 管理・データフレームの (type, subtype) の名前（表を読みやすくするため）
 FRAME_NAMES = {
   (0, 0): "AssocReq", (0, 1): "AssocResp", (0, 4): "ProbeReq", (0, 5): "ProbeResp",
@@ -70,7 +74,7 @@ def total_occupancy(out_dir):
 
   列: <日>（airtime_ampdu から。主に使う値）と <日>_raw（airtime から。A-MPDU を補正する前の値）
   """
-  c = add_condition(pd.read_csv(out_dir / "summary_cast.csv"))
+  c = add_condition(pd.read_csv(out_dir / "summary_cast.csv", **READ_CSV))
   g = c.groupby(["cond", "ch", "day"])[["occupancy_ampdu", "occupancy"]].sum() * 100
   main = g["occupancy_ampdu"].unstack("day")
   raw = g["occupancy"].unstack("day").add_suffix("_raw")
@@ -78,7 +82,12 @@ def total_occupancy(out_dir):
 
 
 def own_breakdown(frames, path):
-  """表2: 自分の機器だけの占有率（%）。宛先の種類、Beacon、再送、外部（参考）"""
+  """表2: 自分の機器だけの占有率（%）。宛先の種類、Beacon、再送、外部（参考）
+
+  再送は2つ出す。retry: Retry ビットが立ったフレームだけ。retry_or_retx: Retry ビットか、
+  シーケンス番号から見た再送（ana.py の retx）。この実験の AP は Retry ビットを立てずに再送するので、
+  再送の量は retry_or_retx で見る（retry だけだと AP の再送がほとんど抜ける）。
+  """
   d = frames
   dur = d["time"].max() - d["time"].min()
   own = d[~d["device"].isin(NOT_OWN)]
@@ -91,6 +100,7 @@ def own_breakdown(frames, path):
     "unicast": pct(own.loc[own["cast"] == "unicast", AIR].sum(), dur),
     "ap_beacon": pct(ap_beacon[AIR].sum(), dur),
     "retry": pct(own.loc[own["retry"], AIR].sum(), dur),
+    "retry_or_retx": pct(own.loc[own["retry"] | own["retx"], AIR].sum(), dur),
     "external": pct(d.loc[d["device"] == "external", AIR].sum(), dur),
   }
 
@@ -165,11 +175,11 @@ def main():
   print("== 表1: 全送信元の合計の占有率（%）\n", t1)
 
   # 表2〜5（主なチャネルのファイルを1つずつ読む）
-  usecols = ["file", "time", "type", "subtype", "cast", "device", AIR, "retry",
+  usecols = ["file", "time", "type", "subtype", "cast", "device", AIR, "retry", "retx",
              "proto", "pm", "beacon_int_tu"]
   t2, t3, t4, t5 = [], [], [], []
   for path in sorted(out_dir.glob(f"*_{MAIN_CH}_*.csv")):
-    frames = pd.read_csv(path, usecols=usecols, low_memory=False)
+    frames = pd.read_csv(path, usecols=usecols, low_memory=False, **READ_CSV)
     t2.append(own_breakdown(frames, path))
     t3.append(group_frames_after_beacon(frames, path))
     t4.append(own_frame_kinds(frames, path))
@@ -188,7 +198,7 @@ def main():
   print("\n== 表5: Null Data と PM=1 の件数\n", t5.to_string(index=False))
 
   # 表6: APのBeacon取得率（ana.py の beacon_capture.csv から）
-  b = add_condition(pd.read_csv(out_dir / "beacon_capture.csv"))
+  b = add_condition(pd.read_csv(out_dir / "beacon_capture.csv", **READ_CSV))
   t6 = b[b["device"] == AP_NAME].pivot_table(index=["cond", "ch"], columns="day", values="rate_by_seq")
   t6 = (t6 * 100).round(1)
   t6.to_csv(report_dir / "6_ap_beacon_capture.csv")

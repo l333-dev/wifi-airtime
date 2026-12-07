@@ -51,3 +51,15 @@ def test_column_after_retry():
   out = run([(0.0, A, B, 1, False)])
   cols = list(out.columns)
   assert cols[cols.index("retry") + 1] == "retx"
+
+
+def test_tid_separate_streams():
+  # QoS の TID ごとにシーケンス番号は別に数えられるので、TID が違えば同じ番号でも再送ではない
+  df = pd.DataFrame([(0.0, A, B, 100, False, 0), (0.1, A, B, 100, False, 6), (0.2, A, B, 100, False, 0)],
+                    columns=["time", "src", "dst", "seq", "retry", "tid"])
+  out = ana.mark_retx(df)
+  assert list(out["retx"]) == [False, False, True]
+  # QoS でないフレーム（tid が空欄）は、1つの流れとして比べる
+  df = pd.DataFrame([(0.0, A, B, 7, False, None), (0.1, A, B, 7, False, None)],
+                    columns=["time", "src", "dst", "seq", "retry", "tid"])
+  assert list(ana.mark_retx(df)["retx"]) == [False, True]

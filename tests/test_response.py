@@ -80,3 +80,21 @@ def test_fallback_rate():
   assert ana.fallback_response_rate(6.5) == (6.0, False)
   assert ana.fallback_response_rate(5.5) == (5.5, False)
   assert math.isclose(ana.phy_rate(7, True, True, None), 150.0)
+
+
+def test_recorded_block_ack():
+  # A-MPDU の直後に Block Ack が記録されていれば 0
+  ba = row(0.0004, 1, ana.SUBTYPE_BA, STA, AP, rate=24.0)
+  out = run([row(0.0, 2, 8, AP, STA, mcs=4, ampdu_id=1, ampdu_pos=1),
+             row(0.0003, 2, 8, AP, STA, mcs=4, ampdu_id=1, ampdu_pos=2), ba])
+  assert out.loc[1, "airtime_resp_est"] == 0
+
+
+def test_max_gap():
+  # 応答とみなす時刻差（max_gap）を短くすると、遅れて記録された ACK は応答とみなさない
+  rows = [row(0.0, 2, 8, AP, STA, mcs=7), ack(0.0015, AP, STA, 24.0)]
+  assert run(rows).loc[0, "airtime_resp_est"] == 0
+  df = pd.DataFrame(rows)
+  df["ampdu_id"] = df["ampdu_id"].astype("Int64")
+  df["ampdu_pos"] = df["ampdu_pos"].astype("Int64")
+  assert ana.estimate_response(df, max_gap=0.001).loc[0, "airtime_resp_est"] == 34
