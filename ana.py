@@ -5,13 +5,14 @@
 
 使い方:
   python ana.py キャプチャのフォルダ [-o 出力フォルダ] [--devices 機器対応表.csv]
-                [--group-by 列名,列名,...] [--no-all]
+                [--group-by 列名,列名,...] [--no-all] [--resp-gap 秒]
 
 出力（すべて出力フォルダに保存）:
   <ファイル名>.csv        1フレーム1行の表（ファイルごと）
   all.csv                 全ファイルの表を縦につないだもの（集計には使わない。--no-all で作らない）
   summary_<列名>.csv      ファイル×切り口ごとの占有時間・占有率。切り口は --group-by で選ぶ
-                          既定: type, cast（宛先の種類）, device（送信元の機器）, retry, proto（プロトコル）
+                          既定: type, cast（宛先の種類）, device（送信元の機器）, retry, retry_or_retx（再送）,
+                                proto（プロトコル）
   beacon_capture.csv      ファイル×Beacon送信元ごとの取得率（取りこぼしの推定）
 
 エアタイムを計算できる方式:
@@ -22,6 +23,17 @@
   フレーム1つの送信時間（プリアンブル＋ヘッダ＋データ）だけを数える。
   SIFS/DIFS/バックオフなど、フレームの間の待ち時間は含まない。
   モニターが取りこぼしたフレームは数えられないので、値は下限の推定値になる。
+
+  A-MPDU は、1行ごとの airtime 列とは別に、まとまりを1回の送信として計算した airtime_ampdu 列も出す（group_ampdu）。
+  A-MPDU の判定は、モニターのドライバ（rtl8xxxu）が2個目以降のサブフレームの RSSI を 0 にする性質に頼っている。
+  記録されなかった応答フレーム（Block Ack、ACK）の推定値は airtime_resp_est 列に出す（合計には足さない）。
+
+送信元（tx 列、device 列）:
+  ACK と CTS には送信元アドレス（addr2）が無いので、直前のフレームから送信元を推定する（infer_tx）。
+  device 列は src ではなく tx から引く。推定できなかった ACK は device が "no_src" になる。
+
+再送（retry 列、retx 列）:
+  retry は Retry ビットのまま。retx はシーケンス番号から見た再送（mark_retx）。
 """
 
 import argparse  # コマンドライン引数（python ana.py の後ろに書く指定）を扱う標準ライブラリ
@@ -29,7 +41,7 @@ import math  # 切り上げ(math.ceil)に使う標準ライブラリ
 from pathlib import Path  # フォルダやファイルのパスを扱う標準ライブラリ
 
 import pandas as pd  # 表（DataFrame）を扱うライブラリ。集計やCSV保存に使う
-from scapy.all import PcapReader, Dot11, Dot11Beacon, RadioTap  # PcapReader: pcapを1パケットずつ読む / Dot11: Wi-Fiフレーム / Dot11Beacon: Beaconの本体 / RadioTap: 電波情報
+from scapy.all import PcapReader, Dot11, Dot11Beacon, Dot11QoS, RadioTap  # Dot11QoS: QoS Control 欄（TID）/ PcapReader: pcapを1パケットずつ読む / Dot11: Wi-Fiフレーム / Dot11Beacon: Beaconの本体 / RadioTap: 電波情報
 from scapy.all import ARP, EAPOL, ICMP, IP, IPv6, TCP, UDP  # データフレームの中身（プロトコル）の判定に使う
 
 
@@ -51,13 +63,38 @@ FREQ_5GHZ_START = 3000
 BROADCAST = "ff:ff:ff:ff:ff:ff"  # ブロードキャストの宛先アドレス
 
 # 集計の切り口の既定値。--group-by で変えられる。列名ごとに summary_<列名>.csv ができる
-DEFAULT_GROUP_KEYS = ["type", "cast", "device", "retry", "proto"]
+# retry は Retry ビットだけ、retry_or_retx は Retry ビットか retx（シーケンス番号から見た再送）。
+# Retry ビットを立てずに再送する機器（この研究の AP）があるので、再送の量は retry_or_retx で見る
+DEFAULT_GROUP_KEYS = ["type", "cast", "device", "retry", "retry_or_retx", "proto"]
 
 # 1TU（Time Unit）の長さ（秒）。Beaconの送信間隔は TU 単位でBeaconの中に書かれている
 TU_S = 1024e-6
 
 # シーケンス番号は 0〜4095 で一周する（12ビット）
 SEQ_MODULO = 4096
+
+# 制御フレーム（type 1）のサブ種別の番号
+SUBTYPE_RTS = 11  # RTS: 送信の予約を頼む
+SUBTYPE_CTS = 12  # CTS: 予約に応える（または自分で予約する CTS-to-self）
+SUBTYPE_ACK = 13  # ACK: ユニキャストを受け取ったことを返す
+SUBTYPE_BA = 9    # Block Ack: A-MPDU を受け取ったことを、まとめて返す
+
+# 応答フレームの長さ（バイト、FCS込み）。airtime_resp_est（estimate_response）に使う
+ACK_LEN = 14  # Frame Control(2) + Duration(2) + RA(6) + FCS(4)
+BA_LEN = 32   # 上の14 + TA(6) + BA Control(2) + 開始シーケンス番号(2) + ビットマップ(8)。Compressed Block Ack
+
+# 応答のレートが記録から決められない時に使う、規格の必須レート（Mbps）。
+# 応答は「応答を求めたフレームの速度以下で、いちばん速い必須レート」で送る（同じ変調方式の中で選ぶ）
+MANDATORY_CCK = [1.0, 2.0, 5.5, 11.0]
+MANDATORY_OFDM = [6.0, 12.0, 24.0]
+
+# retx 列（シーケンス番号から見た再送）で、同じ TA・RA・シーケンス番号のフレームを探す範囲（秒）
+# retry ビットを立てずに再送する機器があるため、ビットとは別に判定する（mark_retx を参照）
+RETX_WINDOW_S = 1.0
+
+# ACK/CTS の送信元を推定する時に、直前のフレームとの時刻差がこれ（秒）未満なら「応答」とみなす
+# 本来の間隔は SIFS（10マイクロ秒）だが、受信時刻の記録は粗いことがあるので余裕を持たせる。--resp-gap で変えられる
+DEFAULT_RESP_GAP = 0.002
 
 # よく出るUDPのポート番号と、その名前（proto列に使う）。足したければここに書く
 UDP_PORT_NAMES = {
@@ -81,6 +118,21 @@ HT_BITS_40MHZ = [54, 108, 162, 216, 324, 432, 486, 540]
 
 # HT-LTF（チャネル推定用の信号）の数。空間ストリーム数で決まる（3ストリームでも4個）
 HT_LTF_COUNT = {1: 1, 2: 2, 3: 4, 4: 4}
+
+# A-MPDU（複数のフレームを1回の送信にまとめたもの）の推定に使う値。group_ampdu を参照
+AMPDU_DELIMITER = 4     # サブフレームの先頭に付くデリミタの長さ（バイト）
+AMPDU_ALIGN = 4         # サブフレームは4バイト境界までパディングする（最後のサブフレームを除く）
+AMPDU_SEQ_WINDOW = 64   # 1つの A-MPDU に入るシーケンス番号の範囲（Block Ack のウィンドウ）
+# 2個目以降のサブフレームの TSFT は、1つ前のサブフレームの TSFT ＋ その送信時間 になる。
+# その「ずれ」の許容幅（マイクロ秒）。file_ch1_25 で、直前と同じ TA・RA・MCS の RSSI=0 の 71,961 行では、
+# ずれは ±6µs 以内が 68,399 行（95.05%）、±12µs 以内が 71,800 行、12〜16µs が 68 行（すべて MCS 0・1538 バイトで
+# -12.31µs）、16µs を超えるのが 93 行（最小 18.71µs。間のサブフレームの取りこぼし）だった。
+# 続きとみなせる行の最大（12.31µs）と取りこぼし（18.71µs 以上）の間にある 16µs（HT の4シンボル分）にする
+AMPDU_TSFT_TOL_US = 16
+
+# 受信信号強度（rssi）が 0 の行は、実際の値ではなく「記録されていない」とみなす。
+# このモニターでは、A-MPDU の2個目以降のサブフレームの rssi が 0 になる（0 dBm の受信は現実的に起きない）
+RSSI_MISSING = 0
 
 
 # ============================================================
@@ -118,6 +170,15 @@ def airtime_ofdm(frame_len, rate, freq):
   return 20 + n_sym * 4 + signal_extension(freq)
 
 
+def ht_bits_per_symbol(mcs, bw40):
+  """HT の1シンボルで運べるデータビット数。MCS 0〜31 以外なら None"""
+  if mcs is None or not 0 <= mcs <= 31:
+    return None
+  streams = mcs // 8 + 1  # 空間ストリーム数。0〜7 は1ストリーム、8〜15 は2ストリーム…
+  table = HT_BITS_40MHZ if bw40 else HT_BITS_20MHZ
+  return table[mcs % 8] * streams
+
+
 def airtime_ht(frame_len, mcs, bw40, short_gi, freq):
   """HT-mixed（802.11n）の送信時間。MCS 0〜31 に対応。範囲外なら None
 
@@ -125,16 +186,16 @@ def airtime_ht(frame_len, mcs, bw40, short_gi, freq):
   bw40: Trueなら40MHz幅、Falseなら20MHz幅
   short_gi: Trueならショートガードインターバル（1シンボル3.6マイクロ秒）
   freq: 周波数（MHz）。信号拡張を足すかどうかの判定に使う
+  frame_len: 1フレームなら MPDU の長さ。A-MPDU なら PSDU 全体の長さ（group_ampdu を参照）
 
   まだ補正していない点（HTユニキャストが実際に取れてから対応する）:
     - LDPC（fec列が1）のフレームは TAIL(6ビット) が無いが、ここでは足している
     - STBC（stbc列が1以上）のフレームはシンボル数を偶数に切り上げるが、ここではしていない
   """
-  if mcs is None or not 0 <= mcs <= 31:
+  bits_per_symbol = ht_bits_per_symbol(mcs, bw40)
+  if bits_per_symbol is None:
     return None
   streams = mcs // 8 + 1  # 空間ストリーム数
-  table = HT_BITS_40MHZ if bw40 else HT_BITS_20MHZ
-  bits_per_symbol = table[mcs % 8] * streams
 
   # 先頭の固定部分: L-STF(8) + L-LTF(8) + L-SIG(4) + HT-SIG(8) + HT-STF(4) + HT-LTF(4×個数)
   preamble = 8 + 8 + 4 + 8 + 4 + 4 * HT_LTF_COUNT[streams]
@@ -260,22 +321,209 @@ def load_devices(path):
 def device_name(src, devices):
   """送信元MACアドレスを機器名に置き換える
 
-  対応表なし → "unknown"、送信元が無いフレーム（ACKなど）→ "no_src"、
+  対応表なし → "unknown"、送信元が分からないフレーム（推定できなかったACKなど）→ "no_src"、
   対応表に無いアドレス → "external"（自分の機器以外の電波）
   """
   if devices is None:
     return "unknown"
-  if src is None:
+  # 表の空欄は None ではなく NaN（数値）になることがあるので、文字列かどうかで判定する
+  if not isinstance(src, str):
     return "no_src"
   return devices.get(src.lower(), "external")
+
+
+def infer_tx(df, max_gap=DEFAULT_RESP_GAP):
+  """ACK と CTS の送信元を推定し、tx 列（送信元）と tx_inferred 列を足した表を返す
+
+  ACK と CTS には送信元アドレス（addr2）が無い。そこで、直前のフレームとの関係から送信元を決める。
+    データ → ACK: ACK を送るのはデータの受信者。直前のフレームの src が ACK の dst と同じなら、
+                  送信元 = 直前のフレームの dst
+    RTS → CTS:    CTS を送るのは RTS の受信者。直前の RTS の src が CTS の dst と同じなら、
+                  送信元 = 直前の RTS の dst
+    CTS-to-self:  直前に一致する RTS が無い CTS は、自分あての CTS とみなし、送信元 = dst
+  どれにも当てはまらない ACK の送信元は不明（空）にする。
+  「直前」とみなすのは、時刻差が max_gap 秒未満のものだけ。
+  直前のフレームの dst がユニキャストでない時は、応答ではないので推定しない
+  （ブロードキャストやマルチキャストには ACK も CTS も返らないため）。
+
+  ACK/CTS 以外の行は、tx = src、tx_inferred = False になる。
+  表は時刻順に並べ直して返す（同じ時刻の行は元の順番のまま）。
+  """
+  # 時刻順に並べる。kind="stable" で、同じ時刻の行の順番を変えない
+  df = df.sort_values("time", kind="stable").reset_index(drop=True)
+  if df.empty:
+    df["tx"] = df["src"]
+    df["tx_inferred"] = pd.Series(dtype=bool)
+    return df
+
+  # 1行前（直前のフレーム）の値。shift() で1行ずつ下にずらす
+  prev_src = df["src"].shift()
+  prev_dst = df["dst"].shift()
+  prev_is_rts = (df["type"].shift() == 1) & (df["subtype"].shift() == SUBTYPE_RTS)
+  gap = df["time"] - df["time"].shift()  # 直前のフレームとの時刻差（秒）。先頭の行は NaN
+
+  is_ack = (df["type"] == 1) & (df["subtype"] == SUBTYPE_ACK)
+  is_cts = (df["type"] == 1) & (df["subtype"] == SUBTYPE_CTS)
+
+  # 直前のフレームの宛先がユニキャストか（空欄なら False）
+  prev_unicast = prev_dst.map(lambda a: isinstance(a, str) and classify_cast(a) == "unicast")
+
+  # 「直前のフレームの送信元 = この応答の宛先」かつ、時刻差が max_gap 未満
+  # 空欄どうし（NaN と NaN）を同じとみなさないよう、dst が空でないことも確かめる
+  match = df["dst"].notna() & (prev_src == df["dst"]) & (gap < max_gap) & prev_unicast
+
+  ack_ok = is_ack & match                    # データなど → ACK
+  cts_ok = is_cts & match & prev_is_rts      # RTS → CTS
+  cts_self = is_cts & ~cts_ok & df["dst"].notna()  # CTS-to-self
+
+  # tx 列を作る。ACK/CTS はいったん空にしてから、推定できたものだけ埋める
+  tx = df["src"].where(~(is_ack | is_cts), None)
+  tx = tx.mask(ack_ok | cts_ok, prev_dst)  # 応答を送ったのは、直前のフレームの受信者
+  tx = tx.mask(cts_self, df["dst"])         # CTS-to-self は、宛先が自分自身
+
+  # src 列のすぐ後ろに tx と tx_inferred を入れる
+  pos = df.columns.get_loc("src") + 1
+  df.insert(pos, "tx", tx)
+  df.insert(pos + 1, "tx_inferred", ack_ok | cts_ok | cts_self)
+  return df
+
+
+def unwrap_seq(seq):
+  """0〜4095 で一周するシーケンス番号を、一周をまたいでも増え続ける通し番号に直す
+
+  直前の番号との差を -2048〜2047 の範囲で解釈して足していく。
+  4095 → 0 は +1（一周した）、10 → 8 は -2（再送などで少し戻った）とみなす。
+  seq: 1つの送信の流れ（TA→RA）の番号を時刻順に並べたもの
+  """
+  step = seq.diff().fillna(0)
+  step = (step + SEQ_MODULO // 2) % SEQ_MODULO - SEQ_MODULO // 2  # -2048〜2047 に直す
+  return seq.iloc[0] + step.cumsum() if len(seq) else seq
+
+
+def mark_retx(df, window=RETX_WINDOW_S):
+  """シーケンス番号から再送を見つけ、retx 列を retry 列のすぐ後ろに足す
+
+  retx = True: 同じ TA（src）・RA（dst）・シーケンス番号のフレームが、直前 window 秒以内にある。
+  retx の後ろに retry_or_retx 列（retry か retx のどちらかが True）も足す。再送を漏れなく数える時に使う。
+  シーケンス番号は QoS の TID ごとに別に数えられる（IEEE 802.11-2020 10.3.2.14）ので、
+  QoS のフレームは TID ごと、QoS でないフレーム（管理、非 QoS Data）は TID の無い1つの流れとして比べる。
+  tid 列が無い表では、TID を区別しない。
+  retry 列（Frame Control の Retry ビット）とは別の判定。retry ビットを立てずに、
+  同じシーケンス番号を（MCS を下げるなどして）送り直す機器があるため。
+  番号の一周（4096）は unwrap_seq で通し番号に直してから比べるので、
+  一周して同じ番号に戻っただけのフレームを再送とみなさない。
+  シーケンス番号か送信元の無いフレーム（ACK/CTS など）は False。
+  df は時刻順に並んでいること（infer_tx の後に呼ぶ）。
+  """
+  retx = pd.Series(False, index=df.index)
+  has = df["seq"].notna() & df["src"].notna() & df["dst"].notna()
+  # TID が空欄（QoS でない）のフレームは -1 という1つの流れにまとめる
+  tid = df["tid"].fillna(-1) if "tid" in df.columns else pd.Series(-1, index=df.index)
+  for _, g in df[has].groupby([df["src"], df["dst"], tid], sort=False):
+    useq = unwrap_seq(g["seq"].astype(float))
+    # 同じ通し番号のうち、1つ前に出た時刻
+    prev_time = g["time"].groupby(useq).shift()
+    retx.loc[g.index] = (g["time"] - prev_time) <= window
+  df.insert(df.columns.get_loc("retry") + 1, "retx", retx)
+  df.insert(df.columns.get_loc("retx") + 1, "retry_or_retx", df["retry"].astype(bool) | retx)
+  return df
+
+
+def ampdu_subframe_len(frame_len, last):
+  """A-MPDU のサブフレーム1つの長さ（バイト）= デリミタ(4) + MPDU + 4バイト境界までのパディング
+
+  最後のサブフレームはパディングしない（HT の A-MPDU の決まり。最大3バイトの差）。
+  """
+  n = AMPDU_DELIMITER + frame_len
+  if not last:
+    n += (-n) % AMPDU_ALIGN
+  return n
+
+
+def group_ampdu(df, tol=AMPDU_TSFT_TOL_US):
+  """A-MPDU のまとまりを推定し、ampdu_id、ampdu_pos、airtime_ampdu の列を足す
+
+  A-MPDU は、複数のフレーム（サブフレーム）を1回の送信にまとめたもの。プリアンブルは1回しか付かないが、
+  モニターはサブフレームを1行ずつ記録するので、airtime 列（1行ごとに計算）ではプリアンブルを重ねて数えてしまう。
+
+  1つ前の行と同じ A-MPDU の続き（2個目以降のサブフレーム）とみなす条件（すべて満たす）:
+    - どちらも HT のフレーム
+    - この行の rssi が 0（このモニターでは、2個目以降のサブフレームの rssi が 0 になる）
+    - 送信元(TA)・宛先(RA)・MCS・帯域幅・GI が同じ
+    - シーケンス番号の差が 1〜63（Block Ack の再送で番号が飛ぶことがあるので、連続とは限らない）
+    - TSFT の差が、1つ前のサブフレームの送信時間と tol マイクロ秒以内で一致する
+      （サブフレームの TSFT は、そのサブフレームが始まった時刻を指すため）
+  先頭のサブフレームは、ふつうは rssi が記録されている行になる。ただし先頭（や途中）のサブフレームを
+  モニターが取りこぼすと、rssi が 0 の行から新しいまとまりが始まる（ampdu_pos = 1 でも rssi が 0）。
+  残った rssi = 0 の行が1行だけなら、まとまりにならず単独のフレームとして扱う。
+  TSFT が 32 ビットで一周する所や、TSFT の系列が入れ替わる所は、ずれが大きくなるので、そこでまとまりが切れる。
+  rssi が全部のサブフレームに記録されるモニターでは、まとまりは見つからない（airtime_ampdu = airtime になる）。
+
+  足す列:
+    ampdu_id:      A-MPDU の番号（ファイル内で1から）。まとまっていないフレームは空欄
+    ampdu_pos:     A-MPDU の中での順番（先頭が1）。まとまっていないフレームは空欄
+    airtime_ampdu: A-MPDU を1回の送信として計算したエアタイム（マイクロ秒）を、
+                   各サブフレームの長さの割合で分けたもの。まとまりの合計は1回の送信時間に一致する。
+                   まとまっていないフレームは airtime と同じ
+  df は時刻順に並んでいること（infer_tx の後に呼ぶ）。
+  """
+  ht = df["mcs"].notna() & df["src"].notna() & df["mac_ts"].notna()
+  prev = df.shift()
+  prev_ht = ht.shift(fill_value=False)
+
+  # 1つ前のサブフレームの送信時間（マイクロ秒）。最後ではないので、パディングまで含む
+  prev_bits = [ht_bits_per_symbol(int(m), bool(b)) if prev_ok else None
+               for m, b, prev_ok in zip(prev["mcs"], prev["bw40"], prev_ht)]
+  prev_bits = pd.Series(prev_bits, index=df.index, dtype=float)
+  sym_us = prev["short_gi"].eq(True).map({True: 3.6, False: 4.0})  # 1シンボルの時間（ショートGIは3.6）
+  prev_sub = AMPDU_DELIMITER + prev["frame_len"]
+  prev_sub = prev_sub + (-prev_sub) % AMPDU_ALIGN
+  prev_us = prev_sub * 8 / prev_bits * sym_us
+
+  same = pd.Series(True, index=df.index)
+  for col in ["src", "dst", "mcs", "bw40", "short_gi"]:
+    same &= df[col] == prev[col]
+  seq_step = (df["seq"] - prev["seq"]) % SEQ_MODULO
+  join = (ht & prev_ht & (df["rssi"] == RSSI_MISSING) & same
+          & seq_step.between(1, AMPDU_SEQ_WINDOW - 1)
+          & ((df["mac_ts"] - prev["mac_ts"] - prev_us).abs() <= tol))
+
+  # まとまりの番号: 続きでない行から新しいまとまりが始まる。2行以上のまとまりだけを A-MPDU とする
+  group = (~join).cumsum()
+  size = group.map(group.value_counts())
+  in_ampdu = size >= 2
+  pos = group.groupby(group).cumcount() + 1
+
+  df["airtime_ampdu"] = df["airtime"].astype(float)  # 割合で分けると小数になるので float にする
+  df["ampdu_id"] = pd.Series(pd.NA, index=df.index, dtype="Int64")
+  df["ampdu_pos"] = pd.Series(pd.NA, index=df.index, dtype="Int64")
+  if not in_ampdu.any():
+    return df
+  df.loc[in_ampdu, "ampdu_id"] = pd.factorize(group[in_ampdu])[0] + 1
+  df.loc[in_ampdu, "ampdu_pos"] = pos[in_ampdu]
+
+  # A-MPDU 全体を1回の送信として計算し、サブフレームの長さの割合で分ける
+  a = df[in_ampdu]
+  sub = pd.Series([ampdu_subframe_len(n, p == s) for n, p, s in
+                   zip(a["frame_len"], pos[in_ampdu], size[in_ampdu])], index=a.index)
+  psdu = sub.groupby(group[in_ampdu]).transform("sum")
+  first = a.groupby(group[in_ampdu]).head(1)  # MCS などはまとまりの中で同じなので、先頭の行から取る
+  ppdu = {g: airtime_ht(int(psdu[i]), int(r["mcs"]), bool(r["bw40"]), bool(r["short_gi"]),
+                        None if pd.isna(r["freq"]) else r["freq"])
+          for i, g, (_, r) in zip(first.index, group[first.index], first.iterrows())}
+  df.loc[in_ampdu, "airtime_ampdu"] = group[in_ampdu].map(ppdu) * sub / psdu
+  return df
 
 
 # ============================================================
 # 1ファイルの解析と集計
 # ============================================================
 
-def analyze_file(path, devices):
-  """1つのキャプチャファイルを、1フレーム1行の表(DataFrame)にして返す"""
+def analyze_file(path, devices, resp_gap=DEFAULT_RESP_GAP):
+  """1つのキャプチャファイルを、1フレーム1行の表(DataFrame)にして返す
+
+  resp_gap: ACK/CTS の送信元を推定する時の、直前のフレームとの時刻差の上限（秒）。infer_tx を参照
+  """
   rows = []  # 1パケット=1行の辞書をためるリスト。最後に表へ変換する
 
   # PcapReader は1パケットずつ読む（大きなファイルでもメモリを使い切らない）
@@ -323,6 +571,9 @@ def analyze_file(path, devices):
       sc = getattr(d, "SC", None)
       seq = sc >> 4 if sc is not None else None
 
+      # QoS Data / QoS Null の TID（0〜15）。シーケンス番号は TID ごとに別に数えられる。QoS でなければ None
+      tid = p[Dot11QoS].TID if p.haslayer(Dot11QoS) else None
+
       # Beaconなら、Beaconに書かれた送信間隔（TU）。Beacon以外は None
       beacon_int = p[Dot11Beacon].beacon_interval if p.haslayer(Dot11Beacon) else None
 
@@ -342,6 +593,10 @@ def analyze_file(path, devices):
         "from_ds": bool(d.FCfield.from_DS), # True: AP→STA 方向（Distribution System から）
         "pm": bool(d.FCfield.pw_mgt),       # True: 送信元がこの後スリープに入る（省電力の通知）
         "seq": seq,             # シーケンス番号（0〜4095）。取りこぼしの推定に使う
+        "tid": tid,             # QoS の TID（0〜15）。QoS でないフレームは空欄
+        # Duration/ID 欄の値（そのまま）。多くのフレームでは NAV（この後、媒体を予約する時間、マイクロ秒）。
+        # ただし PS-Poll（制御 subtype 10）では AID（アソシエーション番号）が入る。最上位ビットが1の値も時間ではない
+        "duration_id": d.ID,
         "beacon_int_tu": beacon_int,  # Beaconの送信間隔（TU。1TU=1.024ミリ秒）。Beacon以外は None
         "src": d.addr2,        # 送信元MACアドレス（ACKなど制御フレームではNoneのことがある）
         "dst": d.addr1,         # この区間の受信者のMACアドレス（addr1）
@@ -350,7 +605,7 @@ def analyze_file(path, devices):
         "rx_cast": classify_cast(d.addr1),       # この区間の受信者(addr1)で判定（以前の cast と同じ）
         "proto": classify_proto(p, d),           # 中身のプロトコル（ARP、mDNS、TCP など）
         "ip_dst": ip_destination(p),             # IPの宛先アドレス（IPでなければ None）
-        "device": device_name(d.addr2, devices), # 送信元の機器名（対応表から）
+        "device": None,                          # 送信元の機器名。表を作った後、tx 列（推定込みの送信元）から引く
         "rate": rate,                            # 送信速度（Mbps）。HTでは None
         "mcs": mcs,                              # HTのMCS番号。HTでなければ None
         "bw40": bw40,                            # HTで40MHz幅なら True
@@ -366,7 +621,141 @@ def analyze_file(path, devices):
         "airtime": calc_airtime(frame_len, rate, short_preamble, mcs, bw40, short_gi, freq),
       })
 
-  return pd.DataFrame(rows)
+  df = pd.DataFrame(rows)
+  if df.empty:
+    return df
+  # 時刻順に並べ、ACK/CTS の送信元を推定する（tx, tx_inferred 列ができる）
+  df = infer_tx(df, resp_gap)
+  # 送信元の機器名は、src ではなく tx（ACK/CTS は推定した送信元）から引く
+  df["device"] = [device_name(t, devices) for t in df["tx"]]
+  # シーケンス番号から再送を見つける（retx 列。retry ビットとは別）
+  df = mark_retx(df)
+  # A-MPDU のまとまりを推定し、まとまり単位のエアタイムを計算する（ampdu_id, ampdu_pos, airtime_ampdu 列）
+  df = group_ampdu(df)
+  # 記録されていない応答フレーム（Block Ack、ACK）のエアタイムを推定する（airtime_resp_est 列）
+  df = estimate_response(df, resp_gap)
+  return df
+
+
+def phy_rate(mcs, bw40, short_gi, rate):
+  """フレームの送信速度（Mbps）。HT は MCS から計算し、それ以外は rate 列の値。分からなければ NaN"""
+  if pd.notna(mcs):
+    bits = ht_bits_per_symbol(int(mcs), bool(bw40))
+    if bits is None:
+      return float("nan")
+    # short_gi は True/False のほか、空欄（NaN）のことがある。NaN は bool() すると True になるので == で比べる
+    sgi = short_gi == True  # noqa: E712
+    return bits / (3.6 if sgi else 4.0)
+  return float(rate) if pd.notna(rate) else float("nan")
+
+
+def fallback_response_rate(data_rate):
+  """記録から決められない時の応答のレート（Mbps）と、ショートプリアンブルかどうか
+
+  CCK の速度（1/2/5.5/11）なら CCK の必須レート、それ以外（OFDM、HT）は OFDM の必須レートから、
+  data_rate 以下でいちばん速いものを選ぶ。プリアンブルはロング（file_ch1_25 の応答はすべてロングだった）。
+  """
+  table = MANDATORY_CCK if data_rate in CCK_RATES else MANDATORY_OFDM
+  usable = [r for r in table if r <= data_rate + 1e-9]
+  return (usable[-1] if usable else table[0]), False
+
+
+def response_rate_map(df, rates):
+  """記録された応答（ACK/CTS）から、{(応答した機器, 応答を求めたフレームの速度): (レート, ショートプリアンブル)} を作る
+
+  infer_tx で送信元を推定できた ACK と、RTS に応えた CTS が対象（CTS-to-self は応答ではないので除く）。
+  応答を求めたフレームは、その直前の行。組み合わせごとに、いちばん多いレートを使う。
+  応答のレートの決め方は機器によって違う（file_ch1_25 では、39Mbps の HT に対して AP は 36Mbps、Pi は 24Mbps で応えた）
+  ので、機器ごとに分ける。
+  """
+  resp = ((df["type"] == 1) & df["subtype"].isin([SUBTYPE_ACK, SUBTYPE_CTS])
+          & df["tx_inferred"].eq(True) & (df["tx"] != df["dst"]) & df["rate"].notna())
+  prev_rate = rates.shift()
+  t = pd.DataFrame({"by": df.loc[resp, "tx"], "data_rate": prev_rate[resp].round(1),
+                    "rate": df.loc[resp, "rate"], "sp": df.loc[resp, "short_preamble"].eq(True)}).dropna()
+  if t.empty:
+    return {}
+  mode = t.groupby(["by", "data_rate"])[["rate", "sp"]].agg(lambda s: s.mode().iloc[0])
+  return {k: (float(v["rate"]), bool(v["sp"])) for k, v in mode.iterrows()}
+
+
+def estimate_response(df, max_gap=DEFAULT_RESP_GAP):
+  """記録されていない応答フレームのエアタイム（マイクロ秒）を推定し、airtime_resp_est 列を足す
+
+  モニターは応答フレームを記録できないことがある（file_ch1_25 では Block Ack が0件、まとめずに送った
+  ユニキャストのデータの ACK は 13.5% しか記録されていない）。記録されなかった応答は、どのエアタイムの列にも入らない。
+  そこで、応答を求めるフレームごとに、応答1回分の送信時間を推定する。合計に足すかどうかは使う側で決める。
+
+  対象と値:
+    A-MPDU（ampdu_id のあるまとまり）: 最後のサブフレームの行に、Block Ack（BA_LEN バイト）1回分
+    まとめずに送ったユニキャストのデータフレーム（type 2、宛先がユニキャスト）: ACK（ACK_LEN バイト）1回分
+    上のどちらかで、直後に応答（ACK か Block Ack）が記録されている: 0（その応答は記録された行のエアタイムに入っている）
+    それ以外のフレーム: 空欄
+  応答のレート: 応答する機器（宛先）と、このフレームの送信速度の組み合わせについて、ファイル内に記録された
+    ACK/CTS のいちばん多いレート（response_rate_map）。記録が無ければ規格の必須レート（fallback_response_rate）。
+  前提と限界: 応答が必ず返ったとみなす（受信に失敗して応答が無かった送信も数えるので、その分は大きめになる）。
+    SIFS（応答の前の待ち時間）は含まない。ユニキャストの管理フレーム（Action など）への ACK は対象外。
+  df は時刻順で、infer_tx と group_ampdu の後であること。
+  """
+  rates = pd.Series([phy_rate(m, b, g, r) for m, b, g, r in
+                     zip(df["mcs"], df["bw40"], df["short_gi"], df["rate"])], index=df.index)
+  rate_map = response_rate_map(df, rates)
+
+  # 直後に、このフレームへの応答が記録されているか
+  nxt = df.shift(-1)
+  near = (nxt["time"] - df["time"]) < max_gap
+  ack_next = (nxt["type"] == 1) & (nxt["subtype"] == SUBTYPE_ACK) & nxt["tx_inferred"].eq(True) & (nxt["dst"] == df["src"])
+  ba_next = (nxt["type"] == 1) & (nxt["subtype"] == SUBTYPE_BA) & (nxt["dst"] == df["src"]) & (nxt["src"] == df["dst"])
+  recorded = near & (ack_next | ba_next)
+
+  unicast = df["dst"].map(lambda a: isinstance(a, str) and classify_cast(a) == "unicast")
+  in_ampdu = df["ampdu_id"].notna()
+  last = in_ampdu & (df["ampdu_pos"] == df.groupby("ampdu_id")["ampdu_pos"].transform("max"))
+  single = (df["type"] == 2) & df["src"].notna() & unicast & ~in_ampdu
+
+  est = pd.Series(float("nan"), index=df.index)
+  for i in df.index[(last | single) & rates.notna()]:
+    if recorded[i]:
+      est[i] = 0.0
+      continue
+    key = (df.at[i, "dst"], round(rates[i], 1))
+    rate, sp = rate_map.get(key) or fallback_response_rate(rates[i])
+    size = BA_LEN if last[i] else ACK_LEN
+    freq = df.at[i, "freq"]
+    est[i] = calc_airtime(size, rate, sp, None, False, False, None if pd.isna(freq) else freq)
+  df["airtime_resp_est"] = est
+  return df
+
+
+def report_ampdu(df):
+  """A-MPDU と推定したまとまりの数と、エアタイムの差を表示する"""
+  n = df["ampdu_id"].nunique()
+  if n == 0:
+    return
+  rows = int(df["ampdu_id"].notna().sum())
+  before = df["airtime"].sum() / 1e6
+  after = df["airtime_ampdu"].sum() / 1e6
+  print(f"  A-MPDU と推定: {n}個（サブフレーム {rows}行）。"
+        f"エアタイム合計 {before:.3f}秒 → まとまり単位 {after:.3f}秒")
+
+
+def report_tx(df):
+  """ACK/CTS のうち、送信元を推定できた割合を表示する
+
+  推定できない ACK は、応答の元のフレーム（データなど）をモニターが取りこぼした可能性が高い。
+  そのため、この割合はモニターの取りこぼしの目安にもなる。
+  """
+  is_ack = (df["type"] == 1) & (df["subtype"] == SUBTYPE_ACK)
+  is_cts = (df["type"] == 1) & (df["subtype"] == SUBTYPE_CTS)
+  resp = is_ack | is_cts
+  if not resp.any():
+    return
+  ok = df["tx_inferred"]
+  cts_self = is_cts & ok & (df["tx"] == df["dst"])  # 送信元＝宛先なら CTS-to-self とみなしたもの
+  print(f"  ACK/CTS の送信元を推定: {int((resp & ok).sum())}/{int(resp.sum())}件"
+        f"（{(resp & ok).sum() / resp.sum() * 100:.1f}%。"
+        f"ACK {int((is_ack & ok).sum())}/{int(is_ack.sum())}、"
+        f"CTS {int((is_cts & ok).sum())}/{int(is_cts.sum())}、うち CTS-to-self {int(cts_self.sum())}）")
 
 
 def report_missing(df):
@@ -387,21 +776,36 @@ def summarize(df, key):
 
   占有率 = その分類のエアタイム合計 ÷ 観測時間
   観測時間 = そのファイルの最初と最後のフレームの時刻差（秒）
+
+  列（前から）: file, duration_s, <key>, frames, missing, airtime_us, airtime_s, occupancy,
+    airtime_ampdu_us, occupancy_ampdu（A-MPDU をまとまり単位で計算した airtime_ampdu 列から）,
+    rssi_mean, rssi_median（rssi が 0 の行は記録されていないとみなして除く）
   """
   duration = df["time"].max() - df["time"].min()
+  # rssi が 0 の行は「記録されていない」（A-MPDU の2個目以降など）。平均・中央値から除く
+  df = df.assign(_rssi=df["rssi"].mask(df["rssi"] == RSSI_MISSING))
 
-  table = df.groupby(key).agg(
+  # dropna=False: key が空欄（rate や mcs など）の行も、空欄という1つの分類として残す。
+  # 付けないと、空欄の行が黙って集計から消え、占有率の合計が全体より小さくなる
+  table = df.groupby(key, dropna=False).agg(
     frames=("airtime", "size"),                         # フレーム数
     missing=("airtime", lambda x: int(x.isna().sum())), # エアタイムを計算できなかった数
     airtime_us=("airtime", "sum"),                      # エアタイム合計（マイクロ秒）
+    airtime_ampdu_us=("airtime_ampdu", "sum"),          # A-MPDU をまとまり単位で計算したエアタイム合計
+    rssi_mean=("_rssi", "mean"),                        # 受信信号強度の平均（dBm。0 を除く）
+    rssi_median=("_rssi", "median"),                    # 受信信号強度の中央値（dBm。0 を除く）
   ).reset_index()
 
   table["airtime_s"] = table["airtime_us"] / 1e6  # 秒に直す
   # 観測時間が0（フレームが1つだけ等）なら、占有率は出せないので空欄にする
   table["occupancy"] = table["airtime_s"] / duration if duration > 0 else float("nan")
+  table["occupancy_ampdu"] = table["airtime_ampdu_us"] / 1e6 / duration if duration > 0 else float("nan")
   table.insert(0, "file", df["file"].iloc[0])  # 先頭にファイル名の列を入れる
   table.insert(1, "duration_s", duration)      # 観測時間の列を入れる
-  return table
+  # 以前からある列を前に、新しい列を後ろに並べる
+  old = ["file", "duration_s", key, "frames", "missing", "airtime_us", "airtime_s", "occupancy"]
+  new = ["airtime_ampdu_us", "occupancy_ampdu", "rssi_mean", "rssi_median"]
+  return table[old + new]
 
 
 def beacon_capture(df):
@@ -468,6 +872,9 @@ def parse_args():
                       help=f"集計の切り口（フレームの表の列名、カンマ区切り。既定: {','.join(DEFAULT_GROUP_KEYS)}）")
   # 任意の指定。付けると all.csv（全ファイルの表をつないだもの）を作らない。大きなキャプチャ向け
   parser.add_argument("--no-all", action="store_true", help="all.csv を作らない")
+  # 任意の引数。ACK/CTS の送信元を推定する時に「直前のフレームへの応答」とみなす時刻差の上限（秒）
+  parser.add_argument("--resp-gap", type=float, default=DEFAULT_RESP_GAP,
+                      help=f"ACK/CTS を直前のフレームへの応答とみなす時刻差の上限（秒。既定: {DEFAULT_RESP_GAP}）")
   return parser.parse_args()
 
 
@@ -494,7 +901,7 @@ def main():
   analyzed = 0                                 # 解析できたファイルの数
   for path in files:
     print("解析中:", path.name)
-    df = analyze_file(path, devices)
+    df = analyze_file(path, devices, args.resp_gap)
     if df.empty:
       print("  Wi-Fiフレームがありません。飛ばします")
       continue
@@ -507,6 +914,8 @@ def main():
     analyzed += 1
     df.to_csv(output_dir / (path.stem + ".csv"), index=False)
     report_missing(df)
+    report_tx(df)
+    report_ampdu(df)
     # 保存長が元の長さより短いフレーム（tshark -s などで切り詰められたもの）の件数
     truncated = int((df["caplen"] < df["wirelen"]).sum())
     if truncated:

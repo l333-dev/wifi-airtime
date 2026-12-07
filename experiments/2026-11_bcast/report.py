@@ -8,6 +8,11 @@ ana.py は汎用のツールなので、この実験だけの決まり（ファ�
   python experiments/2026-11_bcast/report.py out          # この実験の表を作る
 
 出力: <出力フォルダ>/report/ に CSV を保存し、画面にも表示する。
+
+エアタイムは、A-MPDU をまとまり単位で計算した airtime_ampdu 列（ana.py の group_ampdu）を使う。
+表1だけ、比較のために1行ずつ計算した airtime 列（補正前）の占有率も並べる。
+表7（補足）は、記録されていない応答フレームの推定（ana.py の airtime_resp_est）。
+値は上限値（応答が必ず返ったと仮定）で、表1〜6 の占有率には足していない。
 """
 
 import argparse
@@ -25,6 +30,7 @@ import pandas as pd
 NAME_PARTS = ["cond", "ch", "day"]
 
 # 自分の機器ではない device の値（ana.py の device_name の決まりに合わせる）
+# no_src は、ana.py の infer_tx で送信元を推定できなかった ACK/CTS（自分の機器の分かどうか分からない）
 NOT_OWN = {"external", "no_src", "unknown"}
 
 # 自分の機器のうち、APの機器名（devices.csv の name）
@@ -32,6 +38,13 @@ AP_NAME = "AP_Pi3"
 
 # 主な評価に使うチャネル（実験機器がいるチャネル）
 MAIN_CH = "ch1"
+
+# 表に使うエアタイムの列。airtime_ampdu は A-MPDU のプリアンブルを1回だけ数えた値（ana.py の group_ampdu）
+AIR = "airtime_ampdu"
+
+# ana.py の CSV を読む時の指定。proto 列の "null"（Null Data）などを、pandas が欠損値（NaN）に変えないようにする。
+# 空欄だけを欠損値とみなす
+READ_CSV = {"keep_default_na": False, "na_values": [""]}
 
 # 管理・データフレームの (type, subtype) の名前（表を読みやすくするため）
 FRAME_NAMES = {
@@ -59,26 +72,38 @@ def pct(airtime_us, duration_s):
 # ============================================================
 
 def total_occupancy(out_dir):
-  """表1: 全送信元の合計の占有率（%）。条件×チャネル×日"""
-  c = add_condition(pd.read_csv(out_dir / "summary_cast.csv"))
-  return (c.groupby(["cond", "ch", "day"])["occupancy"].sum() * 100).unstack("day").round(2)
+  """表1: 全送信元の合計の占有率（%）。条件×チャネル×日
+
+  列: <日>（airtime_ampdu から。主に使う値）と <日>_raw（airtime から。A-MPDU を補正する前の値）
+  """
+  c = add_condition(pd.read_csv(out_dir / "summary_cast.csv", **READ_CSV))
+  g = c.groupby(["cond", "ch", "day"])[["occupancy_ampdu", "occupancy"]].sum() * 100
+  main = g["occupancy_ampdu"].unstack("day")
+  raw = g["occupancy"].unstack("day").add_suffix("_raw")
+  return pd.concat([main, raw], axis=1).round(2)
 
 
 def own_breakdown(frames, path):
-  """表2: 自分の機器だけの占有率（%）。宛先の種類、Beacon、再送、外部（参考）"""
+  """表2: 自分の機器だけの占有率（%）。宛先の種類、Beacon、再送、外部（参考）
+
+  再送は2つ出す。retry: Retry ビットが立ったフレームだけ。retry_or_retx: Retry ビットか、
+  シーケンス番号から見た再送（ana.py の retx）。この実験の AP は Retry ビットを立てずに再送するので、
+  再送の量は retry_or_retx で見る（retry だけだと AP の再送がほとんど抜ける）。
+  """
   d = frames
   dur = d["time"].max() - d["time"].min()
   own = d[~d["device"].isin(NOT_OWN)]
   ap_beacon = own[(own["device"] == AP_NAME) & (own["type"] == 0) & (own["subtype"] == 8)]
   return {
     "file": path.name,
-    "own_total": pct(own["airtime"].sum(), dur),
-    "broadcast": pct(own.loc[own["cast"] == "broadcast", "airtime"].sum(), dur),
-    "multicast": pct(own.loc[own["cast"] == "multicast", "airtime"].sum(), dur),
-    "unicast": pct(own.loc[own["cast"] == "unicast", "airtime"].sum(), dur),
-    "ap_beacon": pct(ap_beacon["airtime"].sum(), dur),
-    "retry": pct(own.loc[own["retry"], "airtime"].sum(), dur),
-    "external": pct(d.loc[d["device"] == "external", "airtime"].sum(), dur),
+    "own_total": pct(own[AIR].sum(), dur),
+    "broadcast": pct(own.loc[own["cast"] == "broadcast", AIR].sum(), dur),
+    "multicast": pct(own.loc[own["cast"] == "multicast", AIR].sum(), dur),
+    "unicast": pct(own.loc[own["cast"] == "unicast", AIR].sum(), dur),
+    "ap_beacon": pct(ap_beacon[AIR].sum(), dur),
+    "retry": pct(own.loc[own["retry"], AIR].sum(), dur),
+    "retry_or_retx": pct(own.loc[own["retry"] | own["retx"], AIR].sum(), dur),
+    "external": pct(d.loc[d["device"] == "external", AIR].sum(), dur),
   }
 
 
@@ -114,10 +139,34 @@ def own_frame_kinds(frames, path):
   own = d[~d["device"].isin(NOT_OWN) & ~((d["type"] == 0) & (d["subtype"] == 8))]  # Beaconは表2で見る
   own = own.assign(kind=[FRAME_NAMES.get((t, s), f"{t}/{s}") for t, s in zip(own["type"], own["subtype"])])
   table = own.groupby(["device", "kind", "cast", "proto"], dropna=False).agg(
-    frames=("airtime", "size"), airtime_us=("airtime", "sum")).reset_index()
+    frames=(AIR, "size"), airtime_us=(AIR, "sum")).reset_index()
   table["occupancy_pct"] = pct(table["airtime_us"], dur)
   table.insert(0, "file", path.name)
   return table
+
+
+def response_upper(frames, path):
+  """表7（補足）: 記録されていない応答フレームの推定エアタイムの占有率（%）。上限値（応答が必ず返ったと仮定）
+
+  ana.py の airtime_resp_est 列を、応答を求めた送信の送信元（device）で分ける。
+    own_block_ack_upper: 自分の機器が送った A-MPDU への Block Ack
+    own_ack_upper:       自分の機器がまとめずに送ったユニキャストのデータへの ACK
+    own_total_upper:     上の2つの合計
+    external_upper:      外部の機器の送信への応答
+  受信に失敗して応答が返らなかった送信の分も数えるので、実際の値はこれ以下になる。表1〜6 には足していない。
+  """
+  d = frames
+  dur = d["time"].max() - d["time"].min()
+  e = d[d["airtime_resp_est"].notna()]
+  own = ~e["device"].isin(NOT_OWN)
+  ampdu = e["ampdu_id"].notna()
+  return {
+    "file": path.name,
+    "own_block_ack_upper": pct(e.loc[own & ampdu, "airtime_resp_est"].sum(), dur),
+    "own_ack_upper": pct(e.loc[own & ~ampdu, "airtime_resp_est"].sum(), dur),
+    "own_total_upper": pct(e.loc[own, "airtime_resp_est"].sum(), dur),
+    "external_upper": pct(e.loc[e["device"] == "external", "airtime_resp_est"].sum(), dur),
+  }
 
 
 def power_save(frames, path):
@@ -152,15 +201,16 @@ def main():
   print("== 表1: 全送信元の合計の占有率（%）\n", t1)
 
   # 表2〜5（主なチャネルのファイルを1つずつ読む）
-  usecols = ["file", "time", "type", "subtype", "cast", "device", "airtime", "retry",
-             "proto", "pm", "beacon_int_tu"]
-  t2, t3, t4, t5 = [], [], [], []
+  usecols = ["file", "time", "type", "subtype", "cast", "device", AIR, "retry", "retx",
+             "proto", "pm", "beacon_int_tu", "airtime_resp_est", "ampdu_id"]
+  t2, t3, t4, t5, t7 = [], [], [], [], []
   for path in sorted(out_dir.glob(f"*_{MAIN_CH}_*.csv")):
-    frames = pd.read_csv(path, usecols=usecols, low_memory=False)
+    frames = pd.read_csv(path, usecols=usecols, low_memory=False, **READ_CSV)
     t2.append(own_breakdown(frames, path))
     t3.append(group_frames_after_beacon(frames, path))
     t4.append(own_frame_kinds(frames, path))
     t5.extend(power_save(frames, path))
+    t7.append(response_upper(frames, path))
 
   t2 = pd.DataFrame(t2).round(3)
   t3 = pd.DataFrame(t3).round(1)
@@ -175,11 +225,17 @@ def main():
   print("\n== 表5: Null Data と PM=1 の件数\n", t5.to_string(index=False))
 
   # 表6: APのBeacon取得率（ana.py の beacon_capture.csv から）
-  b = add_condition(pd.read_csv(out_dir / "beacon_capture.csv"))
+  b = add_condition(pd.read_csv(out_dir / "beacon_capture.csv", **READ_CSV))
   t6 = b[b["device"] == AP_NAME].pivot_table(index=["cond", "ch"], columns="day", values="rate_by_seq")
   t6 = (t6 * 100).round(1)
   t6.to_csv(report_dir / "6_ap_beacon_capture.csv")
   print("\n== 表6: APのBeacon取得率（%、シーケンス番号から）\n", t6)
+  # 表7（補足）: 記録されていない応答フレームの推定（上限値）
+  t7 = pd.DataFrame(t7).round(3)
+  t7.to_csv(report_dir / "7_response_est_upper.csv", index=False)
+  print(f"\n== 表7（補足）: {MAIN_CH} の記録されていない応答フレームの推定（%）"
+        "\n   上限値（応答が必ず返ったと仮定）。表1〜6 の占有率には足していない\n", t7.to_string(index=False))
+
   print("\n表4（フレームの種類別）は", report_dir / "4_own_frame_kinds.csv", "を見てください")
 
 
