@@ -25,6 +25,7 @@ import pandas as pd
 NAME_PARTS = ["cond", "ch", "day"]
 
 # 自分の機器ではない device の値（ana.py の device_name の決まりに合わせる）
+# no_src は、ana.py の infer_tx で送信元を推定できなかった ACK/CTS（自分の機器の分かどうか分からない）
 NOT_OWN = {"external", "no_src", "unknown"}
 
 # 自分の機器のうち、APの機器名（devices.csv の name）

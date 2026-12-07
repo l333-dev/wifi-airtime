@@ -23,3 +23,11 @@ python experiments/2026-11_bcast/report.py out
 | `4_own_frame_kinds.csv` | ch1 の自分の機器のフレームを、種類×宛先×プロトコルで数えたもの |
 | `5_power_save.csv` | 自分の機器ごとの Null Data と PM=1 の件数 |
 | `6_ap_beacon_capture.csv` | AP の Beacon 取得率 |
+
+## 自分の機器の数え方
+
+- 自分の機器 = `device` が `external`、`no_src`、`unknown` 以外（`report.py` の `NOT_OWN`）
+- `device` は ana.py の `tx`（ACK/CTS は推定した送信元）から引く。自分の機器が返した ACK/CTS は、その機器の分として表2・表4・表5に入る
+  - ACK の宛先（addr1）はユニキャストなので、表2では `unicast` に入る。ブロードキャストには ACK が無いので、これでユニキャストの ACK のコストも含めて比べられる
+  - `no_src` は「送信元を推定できなかった ACK」。自分の機器の分から外れるので、その分だけ自分の機器の占有率は小さめ（下限）になる
+- 以前（`device` を `src` から引いていた版）の結果と比べる時は、ACK/CTS の分だけ自分の機器の値が増えていることに注意する
