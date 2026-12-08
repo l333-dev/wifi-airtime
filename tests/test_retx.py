@@ -65,6 +65,18 @@ def test_tid_separate_streams():
   assert list(ana.mark_retx(df)["retx"]) == [False, True]
 
 
+def test_frag_separate_fragments():
+  # 断片化されたフレームは同じ seq で frag=0, 1, ... となる。別フラグメントは再送とみなさない
+  df = pd.DataFrame([
+    (0.0, A, B, 100, False, 0),
+    (0.01, A, B, 100, False, 1),  # 2個目のフラグメント（再送ではない）
+    (0.02, A, B, 100, False, 1),  # 2個目のフラグメントの再送
+    (0.03, A, B, 101, False, 0),
+  ], columns=["time", "src", "dst", "seq", "retry", "frag"])
+  out = ana.mark_retx(df)
+  assert list(out["retx"]) == [False, False, True, False]
+
+
 def test_retry_or_retx_column():
   # retry_or_retx は retry か retx のどちらかが True。retx のすぐ後ろに入る
   out = run([(0.0, A, B, 100, False), (0.3, A, B, 100, False), (0.5, A, B, 101, True), (0.6, A, B, 102, False)])
