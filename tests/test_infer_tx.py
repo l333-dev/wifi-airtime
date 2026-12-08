@@ -58,17 +58,20 @@ def test_rts_then_cts():
   assert bool(out.loc[1, "tx_inferred"])
 
 
-def test_cts_to_self():
-  # 直前に RTS の無い CTS(宛先A) は、CTS-to-self とみなして送信元 A
+def test_cts_without_rts_not_inferred():
+  # 直前に一致する RTS が無い CTS は、CTS-to-self か RTS 取りこぼしか区別できないため推定しない
   out = run(data(0.0, C, D), cts(0.00005, A))
-  assert out.loc[1, "tx"] == A
-  assert bool(out.loc[1, "tx_inferred"])
-  # 直前がデータで src が一致しても、RTS でなければ CTS-to-self
+  assert pd.isna(out.loc[1, "tx"])
+  assert not bool(out.loc[1, "tx_inferred"])
+  assert ana.device_name(out.loc[1, "tx"], DEVICES) == "no_src"
+  # 直前がデータで src が一致しても、RTS でなければ推定しない
   out = run(data(0.0, A, B), cts(0.00005, A))
-  assert out.loc[1, "tx"] == A
-  # 先頭の CTS（直前のフレームが無い）も CTS-to-self
+  assert pd.isna(out.loc[1, "tx"])
+  assert not bool(out.loc[1, "tx_inferred"])
+  # 先頭の CTS（直前のフレームが無い）も推定しない
   out = run(cts(0.0, A))
-  assert out.loc[0, "tx"] == A
+  assert pd.isna(out.loc[0, "tx"])
+  assert not bool(out.loc[0, "tx_inferred"])
 
 
 def test_ack_after_unrelated_frame():

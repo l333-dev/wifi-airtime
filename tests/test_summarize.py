@@ -16,6 +16,8 @@ def frames():
     "mcs": [None, 7, None, 3],
     "airtime": [100.0, 200.0, 300.0, 400.0],
     "airtime_ampdu": [100.0, 150.0, 300.0, 350.0],
+    "airtime_corr": [125.0, 150.0, 300.0, 350.0],
+    "airtime_corr_tx": [130.0, 150.0, 300.0, 350.0],
     "rssi": [-40, 0, -60, -50],
   })
 
@@ -40,6 +42,8 @@ def test_ampdu_occupancy():
   table = ana.summarize(frames().assign(all="x"), "all")
   assert math.isclose(table["occupancy"].iloc[0], 1000e-6 / 10)
   assert math.isclose(table["occupancy_ampdu"].iloc[0], 900e-6 / 10)
+  # 取りこぼしを補正した airtime_corr 列からも占有率を出す
+  assert math.isclose(table["occupancy_corr"].iloc[0], 925e-6 / 10)
 
 
 def test_rssi_excludes_zero():
@@ -56,3 +60,9 @@ def test_old_columns_first():
   # 以前からある列の並びは変えず、新しい列は後ろに足す
   cols = list(ana.summarize(frames(), "rate").columns)
   assert cols[:8] == ["file", "duration_s", "rate", "frames", "missing", "airtime_us", "airtime_s", "occupancy"]
+
+
+def test_corr_tx_occupancy():
+  # 1回の送信ごとの取得率で補正した airtime_corr_tx 列からも占有率を出す
+  table = ana.summarize(frames().assign(all="x"), "all")
+  assert math.isclose(table["occupancy_corr_tx"].iloc[0], 930e-6 / 10)
