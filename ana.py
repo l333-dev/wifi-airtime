@@ -31,40 +31,32 @@ from scapy.all import PcapReader, Dot11, Dot11Beacon, Dot11QoS, RadioTap, Dot11E
 
 # 設定値
 
-# RadioTap の Flags のビット
 FLAG_SHORT_PREAMBLE = 0x02  
 FLAG_FCS = 0x10             
 FLAG_BAD_FCS = 0x40         
 FCS_LEN = 4                 
 
-# OFDM 系に付く信号拡張（マイクロ秒）と、5GHz帯とみなす周波数の下限（MHz）
-SIGNAL_EXTENSION_US = 6
-FREQ_5GHZ_START = 3000
+SIGNAL_EXTENSION_US = 6 #OFDM系信号拡張(μ)
+FREQ_5GHZ_START = 3000  #5GHz帯下限(MHz)
 
 BROADCAST = "ff:ff:ff:ff:ff:ff"
 
-# device 列のうち、自分の機器ではない値（device_name）
 NOT_OWN_DEVICES = {"external", "no_src", "unknown"}
-
-# 集計の切り口の既定値（--group-by）。列名ごとに summary_<列名>.csv ができる
 DEFAULT_GROUP_KEYS = ["type", "cast", "device", "retry", "retry_or_retx", "proto", "ch_match"]
 
-TU_S = 1024e-6     # 1TU（Beacon の送信間隔の単位）の長さ（秒）
-SEQ_MODULO = 4096  # シーケンス番号は 0〜4095 で一周する
+TU_S = 1024e-6     # 1Time Unitの長さ
+SEQ_MODULO = 4096  # シーケンス番号
 
-# 制御フレーム（type 1）のサブ種別
 SUBTYPE_RTS = 11
 SUBTYPE_CTS = 12
 SUBTYPE_ACK = 13
 SUBTYPE_BA = 9    # Block Ack
 SUBTYPE_BAR = 8   # Block Ack Request
 
-# 管理フレーム（type 0）のサブ種別
 SUBTYPE_PROBE_REQ = 4
 SUBTYPE_PROBE_RESP = 5
 SUBTYPE_BEACON = 8
 
-# (type, subtype) ごとのフレームの種類の短い名前（exchange_table）
 FRAME_KIND = {
   (0, 0): "AssocReq", (0, 1): "AssocResp", (0, 2): "ReassocReq", (0, 3): "ReassocResp",
   (0, 4): "ProbeReq", (0, 5): "ProbeResp", (0, 8): "Beacon", (0, 10): "Disassoc",
@@ -75,36 +67,29 @@ FRAME_KIND = {
   (2, 0): "Data", (2, 4): "Null", (2, 8): "QoSData", (2, 12): "QoSNull",
 }
 
-# SIFS（マイクロ秒。sifs_us）
+#μs
 SIFS_24GHZ_US = 10
 SIFS_5GHZ_US = 16
 
-# 取りこぼしの補正（estimate_capture、flow_capture）
-CAPTURE_MAX_STEP = 64      # シーケンス番号がこれより大きく飛んだ所は、取りこぼしではなく流れの切れ目とみなす
-CAPTURE_MIN_EXPECTED = 20  # 送られたはずの番号がこれ未満の流れは、ぶれるので使わない
-CAPTURE_MIN_RATE = 0.5     # 取得率がこれ未満の送信元（受信できる限界に近い遠くの送信元）は補正しない
+CAPTURE_MAX_STEP = 64      
+CAPTURE_MIN_EXPECTED = 20  
+CAPTURE_MIN_RATE = 0.5     
 
-# 応答フレームの長さ（バイト、FCS込み。estimate_response）
-ACK_LEN = 14  # Frame Control(2) + Duration(2) + RA(6) + FCS(4)
-BA_LEN = 32   # ACK_LEN + TA(6) + BA Control(2) + 開始シーケンス番号(2) + ビットマップ(8)。Compressed Block Ack
+ACK_LEN = 14  
+BA_LEN = 32   
 
-# 応答のレートを記録から決められない時に使う、規格の必須レート（Mbps。fallback_response_rate）
 MANDATORY_CCK = [1.0, 2.0, 5.5, 11.0]
 MANDATORY_OFDM = [6.0, 12.0, 24.0]
 
-# 同じ TA・RA・シーケンス番号のフレームを再送とみなす時間の範囲（秒。mark_retx）
-RETX_WINDOW_S = 1.0
+RETX_WINDOW_S = 1.0 #再送判断基準
 
-# 「直後に続いた」とみなす受信時刻の差の上限（秒。follows_closely。--resp-gap）
 DEFAULT_RESP_GAP = 0.002
 
-# 「直後に続いた」とみなす、TSFT で測った「前の送信の終わり → 次の送信の始まり」の範囲（マイクロ秒。follows_closely）
+#通信が続いたとみなす範囲
 RESP_TSFT_MIN_US = -250
 RESP_TSFT_MAX_US = 300
-# TSFT の差と受信時刻の差がこれ以上食い違えば、TSFT の系列が入れ替わったとみなす（マイクロ秒）
-TSFT_SERIES_JUMP_US = 1_000_000
+TSFT_SERIES_JUMP_US = 1000000
 
-# UDP のポート番号と、proto 列に使う名前
 UDP_PORT_NAMES = {
   5353: "mDNS",
   67: "DHCP", 68: "DHCP",
@@ -115,24 +100,18 @@ UDP_PORT_NAMES = {
   53: "DNS",
 }
 
-# CCK/DSSS の速度（Mbps）。これ以外の速度は OFDM として計算する
-# （ChannelFlags の "Dynamic_CCK_OFDM" にも "CCK" の文字が含まれるため、文字列では判定しない）
 CCK_RATES = {1.0, 2.0, 5.5, 11.0}
 
-# HT の1空間ストリーム・1シンボルあたりのデータビット数（MCS 0〜7。IEEE 802.11-2020 19章）
 HT_BITS_20MHZ = [26, 52, 78, 104, 156, 208, 234, 260]
 HT_BITS_40MHZ = [54, 108, 162, 216, 324, 432, 486, 540]
 
-# 空間ストリーム数ごとの HT-LTF の数
 HT_LTF_COUNT = {1: 1, 2: 2, 3: 4, 4: 4}
 
-# A-MPDU（group_ampdu）
-AMPDU_DELIMITER = 4    # サブフレームの先頭のデリミタの長さ（バイト）
-AMPDU_ALIGN = 4        # サブフレームのパディングの境界（バイト）
-AMPDU_SEQ_WINDOW = 64  # 1つの A-MPDU に入るシーケンス番号の範囲（Block Ack のウィンドウ）
-AMPDU_TSFT_TOL_US = 16 # サブフレームの TSFT と、前のサブフレームの送信時間とのずれの許容幅（マイクロ秒）
+AMPDU_DELIMITER = 4    # サブフレームの先頭
+AMPDU_ALIGN = 4        # サブフレームパディング
+AMPDU_SEQ_WINDOW = 64 
+AMPDU_TSFT_TOL_US = 16
 
-# この値の rssi は「記録されていない」とみなす（このモニターは A-MPDU の2個目以降を 0 にする）
 RSSI_MISSING = 0
 
 
