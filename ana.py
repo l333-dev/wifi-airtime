@@ -26,22 +26,18 @@ import math
 from pathlib import Path
 
 import pandas as pd
-from scapy.all import PcapReader, Dot11, Dot11Beacon, Dot11QoS, RadioTap
-from scapy.all import Dot11EltDSSSet
-from scapy.all import ARP, EAPOL, ICMP, IP, IPv6, TCP, UDP
+from scapy.all import PcapReader, Dot11, Dot11Beacon, Dot11QoS, RadioTap, Dot11EltDSSSet, ARP, EAPOL, ICMP, IP, IPv6, TCP, UDP
 
 
-# ============================================================
 # 設定値
-# ============================================================
 
 # RadioTap の Flags のビット
-FLAG_SHORT_PREAMBLE = 0x02  # ショートプリアンブルで送られた
-FLAG_FCS = 0x10             # キャプチャデータの末尾に FCS が入っている
-FLAG_BAD_FCS = 0x40         # 受信時に FCS が合わなかった
-FCS_LEN = 4                 # FCS の長さ（バイト）
+FLAG_SHORT_PREAMBLE = 0x02  
+FLAG_FCS = 0x10             
+FLAG_BAD_FCS = 0x40         
+FCS_LEN = 4                 
 
-# 2.4GHz帯の OFDM 系に付く信号拡張（マイクロ秒）と、5GHz帯とみなす周波数の下限（MHz）
+# OFDM 系に付く信号拡張（マイクロ秒）と、5GHz帯とみなす周波数の下限（MHz）
 SIGNAL_EXTENSION_US = 6
 FREQ_5GHZ_START = 3000
 
