@@ -264,29 +264,6 @@ def device_name(src, devices):
 
 
 def follows_closely(df, max_gap=DEFAULT_RESP_GAP):
-  """各行が「1つ前の行の直後に、応答の間隔で続いた」かどうかを返す
-
-  意味:
-    ACK/CTS の送信元の推定（infer_tx）、記録された応答の判定（estimate_response）、
-    フレーム交換のまとめ（group_exchange）で、「2つのフレームが続けて送られたか」を同じ基準で判定する。
-  動作:
-    次のどちらかなら True。
-    1. TSFT（mac_ts 列。モニター内部の時計、マイクロ秒）で見た
-         「1つ前の送信の終わり → この行の送信の始まり」
-         = この行の mac_ts − 1つ前の mac_ts − 1つ前のエアタイム（airtime_ampdu、無ければ airtime）
-       が RESP_TSFT_MIN_US〜RESP_TSFT_MAX_US の範囲。
-       ただし「TSFT の差」と「受信時刻の差」が TSFT_SERIES_JUMP_US 以上食い違う所は、
-       TSFT の系列が入れ替わったとみなし、この判定を使わない
-    2. 受信時刻（time 列）の差が max_gap 秒未満
-    1 は、受信時刻のずれ（1つの A-MPDU の中でも最大 13ms）で 2 では切れてしまう組を拾うため。
-    2 は、TSFT では離れていても応答とみなしたい組（モニターが取りこぼした再送への ACK など）を残すため。
-    mac_ts 列かエアタイムの列が無い表では、2 だけで判定する。
-  引数:
-    df: フレームの表（時刻順に並んでいること）
-    max_gap: 受信時刻の差の上限（秒。--resp-gap）
-  戻り値:
-    df と同じ行の bool の Series。先頭の行は False
-  """
   host_gap = df["time"] - df["time"].shift()
   host_ok = (host_gap < max_gap).fillna(False).astype(bool)
   air_col = "airtime_ampdu" if "airtime_ampdu" in df.columns else "airtime"
@@ -301,28 +278,6 @@ def follows_closely(df, max_gap=DEFAULT_RESP_GAP):
 
 
 def infer_tx(df, max_gap=DEFAULT_RESP_GAP):
-  """ACK と CTS の送信元を推定し、tx 列（送信元）と tx_inferred 列を足す
-
-  意味:
-    ACK と CTS には送信元アドレス（addr2）が無いので、そのままでは機器に割り当てられない。
-    ユニキャストに付く ACK のコストを、送った機器の分として数えるために送信元を推定する。
-  動作:
-    1. 表を時刻順に並べ直す（同じ時刻の行は元の順番のまま）
-    2. 次の条件をすべて満たす ACK/CTS は、直前のフレームの dst（直前のフレームの受信者）を送信元とする
-       - 直前のフレームの src が、この ACK/CTS の dst と同じ
-       - 直前のフレームの直後に続いた（follows_closely）
-       - 直前のフレームの dst がユニキャスト（ブロードキャスト・マルチキャストには応答が返らないため）
-       - CTS の場合は、直前のフレームが RTS
-    3. 当てはまらない ACK/CTS の送信元は不明（空）にする。直前に一致する RTS が無い CTS は、
-       CTS-to-self なのか、RTS をモニターが取りこぼした応答の CTS なのかを区別できないため、決めつけない
-    4. ACK/CTS 以外の行は tx = src
-  引数:
-    df: analyze_file で作ったフレームの表
-    max_gap: 受信時刻の差の上限（秒）。follows_closely に渡す
-  戻り値:
-    時刻順に並べ直し、src 列のすぐ後ろに tx 列と tx_inferred 列（送信元を推定できた ACK/CTS なら True）を足した表
-  """
-  # kind="stable": 同じ時刻の行は元の順番のまま
   df = df.sort_values("time", kind="stable").reset_index(drop=True)
   if df.empty:
     df["tx"] = df["src"]
@@ -339,7 +294,6 @@ def infer_tx(df, max_gap=DEFAULT_RESP_GAP):
 
   prev_unicast = prev_dst.map(lambda a: isinstance(a, str) and classify_cast(a) == "unicast")
 
-  # dst.notna(): 空欄どうし（NaN と NaN）を一致とみなさないため
   match = df["dst"].notna() & (prev_src == df["dst"]) & close & prev_unicast
 
   ack_ok = is_ack & match
@@ -355,16 +309,6 @@ def infer_tx(df, max_gap=DEFAULT_RESP_GAP):
 
 
 def unwrap_seq(seq):
-  """0〜4095 で一周するシーケンス番号を、一周をまたいでも増え続ける通し番号に直す
-
-  動作:
-    直前の番号との差を -2048〜2047 の範囲に直して、先頭の番号から足していく。
-    4095 → 0 は +1（一周した）、10 → 8 は -2（再送などで少し戻った）とみなす。
-  引数:
-    seq: 1つの送信の流れ（TA→RA）の番号を時刻順に並べた Series
-  戻り値:
-    通し番号の Series（seq と同じ index）
-  """
   step = seq.diff().fillna(0)
   step = (step + SEQ_MODULO // 2) % SEQ_MODULO - SEQ_MODULO // 2
   return seq.iloc[0] + step.cumsum() if len(seq) else seq
