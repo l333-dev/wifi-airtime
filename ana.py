@@ -114,75 +114,30 @@ AMPDU_TSFT_TOL_US = 16
 
 RSSI_MISSING = 0
 
+# エアタイムの計算（すべてマイクロ秒）
 
-# ============================================================
-# エアタイムの計算（すべてマイクロ秒で返す）
-# ============================================================
 
 def airtime_cck(frame_len, rate, short_preamble):
-  """CCK/DSSS（1, 2, 5.5, 11 Mbps。802.11b の方式）で、フレーム1つの送信時間（マイクロ秒）を返す
-
-  動作:
-    プリアンブル＋PLCPヘッダの固定時間（ロング 192µs、ショート 96µs）に、
-    データ部の時間（ビット数 ÷ 速度。端数は切り上げ）を足す。
-    1Mbps はショートプリアンブルを使えないので、short_preamble でもロングで計算する。
-  引数:
-    frame_len: 802.11 フレームの長さ（バイト、FCS込み）
-    rate: 送信速度（Mbps）
-    short_preamble: True ならショートプリアンブル
-  """
   if short_preamble and rate != 1.0:
-    header = 96   # ショートプリアンブル(72) + PLCPヘッダ(24)
+    header = 96   
   else:
-    header = 192  # ロングプリアンブル(144) + PLCPヘッダ(48)
+    header = 192 
   return header + math.ceil(frame_len * 8 / rate)
 
 
 def signal_extension(freq):
-  """信号拡張（Signal Extension）の長さ（マイクロ秒）を返す
-
-  意味:
-    2.4GHz帯の OFDM 系（ERP-OFDM、HT）のフレームは、最後に 6µs の信号拡張が付く。5GHz帯では付かない。
-  動作:
-    freq が 5GHz帯（FREQ_5GHZ_START 以上）なら 0、それ以外は SIGNAL_EXTENSION_US（6）。
-    freq が分からない（None）時は、この研究の前提の 2.4GHz帯とみなす。
-  引数:
-    freq: 周波数（MHz）
-  """
   if freq is not None and freq >= FREQ_5GHZ_START:
     return 0
   return SIGNAL_EXTENSION_US
 
 
 def airtime_ofdm(frame_len, rate, freq):
-  """OFDM（6〜54 Mbps。2.4GHzの ERP-OFDM＝802.11g、5GHzの 802.11a）で、フレーム1つの送信時間（マイクロ秒）を返す
-
-  動作:
-    1. 送るビット数 = SERVICE(16) + データ(8×長さ) + TAIL(6)
-    2. シンボル数 = 送るビット数 ÷ 1シンボル（4µs）で運べるビット数（速度×4）。端数は切り上げ
-    3. 送信時間 = プリアンブル＋SIGNAL（20µs）+ シンボル数×4µs + 信号拡張（signal_extension）
-  引数:
-    frame_len: フレームの長さ（バイト、FCS込み）
-    rate: 送信速度（Mbps）
-    freq: 周波数（MHz）。信号拡張を足すかどうかの判定に使う
-  """
   bits_per_symbol = rate * 4
   n_sym = math.ceil((16 + 8 * frame_len + 6) / bits_per_symbol)
   return 20 + n_sym * 4 + signal_extension(freq)
 
 
 def ht_bits_per_symbol(mcs, bw40):
-  """HT（802.11n）の1シンボルで運べるデータビット数を返す
-
-  動作:
-    MCS 番号を、空間ストリーム数（mcs // 8 + 1）と変調・符号化率の番号（mcs % 8）に分け、
-    帯域幅ごとの表（HT_BITS_20MHZ / HT_BITS_40MHZ）の値にストリーム数を掛ける。
-  引数:
-    mcs: MCS 番号
-    bw40: True なら 40MHz幅、False なら 20MHz幅
-  戻り値:
-    ビット数。MCS が 0〜31 以外（または None）なら None
-  """
   if mcs is None or not 0 <= mcs <= 31:
     return None
   streams = mcs // 8 + 1
@@ -191,26 +146,6 @@ def ht_bits_per_symbol(mcs, bw40):
 
 
 def airtime_ht(frame_len, mcs, bw40, short_gi, freq):
-  """HT-mixed（802.11n）で、フレーム1つ（または A-MPDU 全体）の送信時間（マイクロ秒）を返す
-
-  動作:
-    1. プリアンブル = L-STF(8) + L-LTF(8) + L-SIG(4) + HT-SIG(8) + HT-STF(4) + HT-LTF(4×個数)。
-       HT-LTF の個数は空間ストリーム数で決まる（HT_LTF_COUNT）
-    2. シンボル数 = (SERVICE(16) + データ(8×長さ) + TAIL(6)) ÷ 1シンボルのビット数（ht_bits_per_symbol）。切り上げ
-    3. データ部の時間 = シンボル数×4µs。ショートGI では1シンボル 3.6µs で、合計を 4µs 単位に切り上げる
-    4. 送信時間 = プリアンブル + データ部の時間 + 信号拡張（signal_extension）
-  引数:
-    frame_len: 1フレームなら MPDU の長さ。A-MPDU なら PSDU 全体の長さ（group_ampdu を参照）
-    mcs: MCS 番号（0〜7 は1ストリーム、8〜15 は2ストリーム…）
-    bw40: True なら 40MHz幅、False なら 20MHz幅
-    short_gi: True ならショートガードインターバル
-    freq: 周波数（MHz）。信号拡張を足すかどうかの判定に使う
-  戻り値:
-    送信時間（マイクロ秒）。MCS が 0〜31 以外なら None
-  まだ補正していない点:
-    - LDPC（fec 列が1）のフレームは TAIL(6ビット) が無いが、ここでは足している
-    - STBC（stbc 列が1以上）のフレームはシンボル数を偶数に切り上げるが、ここではしていない
-  """
   bits_per_symbol = ht_bits_per_symbol(mcs, bw40)
   if bits_per_symbol is None:
     return None
