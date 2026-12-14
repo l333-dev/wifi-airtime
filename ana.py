@@ -114,7 +114,7 @@ AMPDU_TSFT_TOL_US = 16
 
 RSSI_MISSING = 0
 
-# エアタイムの計算（すべてマイクロ秒）
+#エアタイムの計算（すべてマイクロ秒）>
 
 
 def airtime_cck(frame_len, rate, short_preamble):
@@ -154,7 +154,6 @@ def airtime_ht(frame_len, mcs, bw40, short_gi, freq):
 
   n_sym = math.ceil((16 + 8 * frame_len + 6) / bits_per_symbol)
   if short_gi:
-    # 3.6µs × n_sym を 4µs 単位に切り上げる。浮動小数点の誤差を避けるため整数で計算する（3.6 / 4 = 9 / 10）
     data_time = 4 * ((n_sym * 9 + 9) // 10)
   else:
     data_time = n_sym * 4
@@ -163,47 +162,23 @@ def airtime_ht(frame_len, mcs, bw40, short_gi, freq):
 
 
 def calc_airtime(frame_len, rate, short_preamble, mcs, bw40, short_gi, freq):
-  """フレームの方式（HT / CCK / OFDM）を見分けて、送信時間（マイクロ秒）を返す
-
-  動作:
-    mcs があれば HT（airtime_ht）。無ければ rate で見分け、1/2/5.5/11 Mbps は CCK（airtime_cck）、
-    それ以外は OFDM（airtime_ofdm）で計算する。
-  引数:
-    analyze_file が RadioTap から読んだ値（frame_len、rate、short_preamble、mcs、bw40、short_gi、freq）
-  戻り値:
-    送信時間（マイクロ秒）。長さか速度が分からない時や、MCS が範囲外の時は None
-  """
   if frame_len is None:
     return None
   if mcs is not None:
     return airtime_ht(frame_len, mcs, bw40, short_gi, freq)
   if rate is None:
     return None
-  # CCK には信号拡張が無いので freq を渡さない
   if rate in CCK_RATES:
     return airtime_cck(frame_len, rate, short_preamble)
   return airtime_ofdm(frame_len, rate, freq)
 
 
-# ============================================================
-# 分類
-# ============================================================
+#分類>
 
 def classify_cast(dst):
-  """MAC アドレスを broadcast / multicast / unicast に分ける
-
-  動作:
-    ff:ff:ff:ff:ff:ff なら broadcast。それ以外で、先頭オクテットの最下位ビット（グループビット）が
-    1 なら multicast、0 なら unicast。
-  引数:
-    dst: MAC アドレス（文字列）
-  戻り値:
-    "broadcast" / "multicast" / "unicast"。dst が None なら "unknown"
-  """
   if dst is None:
     return "unknown"
   dst = dst.lower()
-  # ブロードキャストもグループビットが1なので、先に調べる
   if dst == BROADCAST:
     return "broadcast"
   first_octet = int(dst.split(":")[0], 16)
@@ -213,41 +188,12 @@ def classify_cast(dst):
 
 
 def destination_address(d):
-  """フレームの本当の宛先（DA: Destination Address）を返す
-
-  意味:
-    データフレームの addr1 は「この区間（無線の1区間）の受信者」で、本当の宛先とは限らない。
-    例えば STA→AP のデータの addr1 は AP で、本当の宛先は addr3 に入っている。
-  動作:
-    ToDS / FromDS ビットで、どのアドレス欄が DA かを決める。
-      ToDS=0           → DA = addr1（AP→STA、または直接通信）
-      ToDS=1, FromDS=0 → DA = addr3（STA→AP。addr1 は AP）
-      ToDS=1, FromDS=1 → DA = addr3（WDS/メッシュなどの4アドレス形式）
-    管理・制御フレームは addr1 が宛先。
-  引数:
-    d: scapy の Dot11（802.11 ヘッダ）
-  """
   if d.type == 2 and d.FCfield.to_DS:
     return d.addr3
   return d.addr1
 
 
 def bss_address(d):
-  """フレームが属する BSS の BSSID（AP のアドレス）を返す
-
-  動作:
-    管理フレームは addr3。データフレームは ToDS / FromDS で決める。
-      ToDS=0, FromDS=0 → addr3（直接通信や IBSS）
-      ToDS=1, FromDS=0 → addr1（STA→AP）
-      ToDS=0, FromDS=1 → addr2（AP→STA）
-      ToDS=1, FromDS=1 → None（WDS。BSSID の欄が無い）
-    制御フレームには BSSID の欄が無いので None（assign_channel でアドレスから補う）。
-    ブロードキャストの BSSID（Probe Request など、どの BSS にも属さない）も None にする。
-  引数:
-    d: scapy の Dot11（802.11 ヘッダ）
-  戻り値:
-    BSSID（文字列）。分からなければ None
-  """
   if d.type == 0:
     bssid = d.addr3
   elif d.type == 2:
@@ -263,17 +209,6 @@ def bss_address(d):
 
 
 def classify_proto(p, d):
-  """フレームの中身のプロトコルを、短い名前で返す（例: ARP、mDNS、TCP）
-
-  動作:
-    管理フレームは "mgmt"、制御フレームは "ctrl"。データフレームは次の順に調べ、最初に当てはまった名前にする。
-      Null / QoS Null → "null"、暗号化 → "encrypted"、ARP、EAPOL、
-      UDP（送信元か宛先のポートが UDP_PORT_NAMES にあればその名前、無ければ "UDP_other"）、TCP、ICMP、
-      IPv6 のその他 → "IPv6_other"、IGMP、IPv4 のその他 → "IPv4_other"、どれでもない → "other"
-  引数:
-    p: scapy のパケット全体
-    d: そのパケットの Dot11（802.11 ヘッダ）
-  """
   if d.type == 0:
     return "mgmt"
   if d.type == 1:
@@ -306,7 +241,6 @@ def classify_proto(p, d):
 
 
 def ip_destination(p):
-  """パケットの IP の宛先アドレス（IPv4 か IPv6）を返す。IP でなければ None"""
   if p.haslayer(IP):
     return p[IP].dst
   if p.haslayer(IPv6):
@@ -315,14 +249,6 @@ def ip_destination(p):
 
 
 def load_devices(path):
-  """機器対応表の CSV を読み、{MACアドレス: 機器名} の辞書を返す
-
-  動作:
-    列 mac、name を読み、MAC アドレスは小文字に、前後の空白は除いてそろえる。
-    # から始まる行はコメントとして無視する。
-  引数:
-    path: 対応表のパス。None（--devices を指定しなかった）なら、何も読まずに None を返す
-  """
   if path is None:
     return None
   table = pd.read_csv(path, dtype=str, comment="#")
@@ -330,20 +256,8 @@ def load_devices(path):
 
 
 def device_name(src, devices):
-  """送信元の MAC アドレスを、機器対応表の機器名に置き換える
-
-  動作:
-    対応表が無い → "unknown"
-    送信元が分からない（推定できなかった ACK/CTS など。空欄や NaN）→ "no_src"
-    対応表にあるアドレス → その機器名
-    対応表に無いアドレス → "external"（自分の機器以外の電波）
-  引数:
-    src: 送信元の MAC アドレス（analyze_file では tx 列の値）
-    devices: load_devices の戻り値
-  """
   if devices is None:
     return "unknown"
-  # 表の空欄は NaN になるので、文字列かどうかで判定する
   if not isinstance(src, str):
     return "no_src"
   return devices.get(src.lower(), "external")
