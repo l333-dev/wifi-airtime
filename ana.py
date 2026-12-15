@@ -315,23 +315,6 @@ def unwrap_seq(seq):
 
 
 def mark_retx(df, window=RETX_WINDOW_S):
-  """シーケンス番号から再送を見つけ、retx 列と retry_or_retx 列を足す
-
-  意味:
-    Retry ビット（retry 列）を立てずに、同じシーケンス番号を（MCS を下げるなどして）送り直す機器がある
-    （この研究の AP）。そのため Retry ビットとは別に、番号から再送を見つける。
-  動作:
-    1. 送信元（src）・受信者（dst）・TID ごとの流れに分ける。シーケンス番号は TID ごとに別に数えられるため
-       （IEEE 802.11-2020 10.3.2.14）。QoS でないフレーム（管理、非 QoS Data）は TID の無い1つの流れにする
-    2. 流れごとに番号を通し番号に直し（unwrap_seq）、一周して同じ番号に戻っただけのフレームを再送と間違えないようにする
-    3. 同じ通し番号（frag 列があればフラグメント番号も同じ）のフレームが、直前 window 秒以内にあれば retx = True
-    シーケンス番号か送信元・受信者の無いフレーム（ACK/CTS など）は False。tid 列が無い表では TID を区別しない。
-  引数:
-    df: フレームの表（時刻順に並んでいること。infer_tx の後に呼ぶ）
-    window: 同じ番号を探す範囲（秒）
-  戻り値:
-    retry 列のすぐ後ろに retx 列、その後ろに retry_or_retx 列（retry か retx が True）を足した表
-  """
   retx = pd.Series(False, index=df.index)
   has = df["seq"].notna() & df["src"].notna() & df["dst"].notna()
   tid = df["tid"].fillna(-1) if "tid" in df.columns else pd.Series(-1, index=df.index)
@@ -346,15 +329,6 @@ def mark_retx(df, window=RETX_WINDOW_S):
 
 
 def ampdu_subframe_len(frame_len, last):
-  """A-MPDU のサブフレーム1つの長さ（バイト）を返す
-
-  動作:
-    デリミタ（4バイト）+ MPDU の長さ + 4バイト境界までのパディング。
-    最後のサブフレームはパディングしない（HT の A-MPDU の決まり。最大3バイトの差）。
-  引数:
-    frame_len: MPDU の長さ（バイト、FCS込み）
-    last: True なら A-MPDU の最後のサブフレーム
-  """
   n = AMPDU_DELIMITER + frame_len
   if not last:
     n += (-n) % AMPDU_ALIGN
@@ -362,35 +336,6 @@ def ampdu_subframe_len(frame_len, last):
 
 
 def group_ampdu(df, tol=AMPDU_TSFT_TOL_US):
-  """A-MPDU のまとまりを推定し、まとまりを1回の送信として計算したエアタイムの列を足す
-
-  意味:
-    A-MPDU は、複数のフレーム（サブフレーム）を1回の送信にまとめたもので、プリアンブルは1回しか付かない。
-    モニターはサブフレームを1行ずつ記録するので、1行ごとに計算した airtime 列ではプリアンブルを重ねて数えてしまう。
-  動作:
-    1. 時刻順に見て、次の条件をすべて満たす行を「1つ前の行と同じ A-MPDU の続き」とする
-       - どちらも HT のフレーム
-       - この行の rssi が 0（このモニター（rtl8xxxu）は、2個目以降のサブフレームの rssi を 0 にする）
-       - 送信元(TA)・宛先(RA)・MCS・帯域幅・GI が同じ
-       - シーケンス番号の差が 1〜63（Block Ack の再送で番号が飛ぶことがあるので、連続とは限らない）
-       - TSFT の差が、1つ前のサブフレームの送信時間と tol マイクロ秒以内で一致する
-         （サブフレームの TSFT は、そのサブフレームが始まった時刻を指すため）
-    2. 続きでない行から新しいまとまりが始まる。2行以上のまとまりだけを A-MPDU とする
-    3. A-MPDU ごとに、サブフレームの長さ（ampdu_subframe_len）の合計で1回の送信時間を計算し（airtime_ht）、
-       各サブフレームの長さの割合で分ける
-    先頭（や途中）のサブフレームをモニターが取りこぼすと、rssi が 0 の行から新しいまとまりが始まる。
-    TSFT が一周する所や系列が入れ替わる所では、ずれが大きくなるのでまとまりが切れる。
-    rssi が全部のサブフレームに記録されるモニターでは、まとまりは見つからない（airtime_ampdu = airtime）。
-  引数:
-    df: フレームの表（時刻順に並んでいること。infer_tx の後に呼ぶ）
-    tol: TSFT のずれの許容幅（マイクロ秒）
-  戻り値:
-    次の列を足した表
-      ampdu_id:      A-MPDU の番号（ファイル内で1から）。まとまっていないフレームは空欄
-      ampdu_pos:     A-MPDU の中での順番（先頭が1）。まとまっていないフレームは空欄
-      airtime_ampdu: A-MPDU の1回の送信時間を、サブフレームの長さの割合で分けた値（マイクロ秒）。
-                     まとまりの合計は1回の送信時間に一致する。まとまっていないフレームは airtime と同じ
-  """
   ht = df["mcs"].notna() & df["src"].notna() & df["mac_ts"].notna()
   prev = df.shift()
   prev_ht = ht.shift(fill_value=False)
