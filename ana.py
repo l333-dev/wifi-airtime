@@ -382,30 +382,9 @@ def group_ampdu(df, tol=AMPDU_TSFT_TOL_US):
   return df
 
 
-# ============================================================
 # 1ファイルの解析と集計
-# ============================================================
 
 def analyze_file(path, devices, resp_gap=DEFAULT_RESP_GAP):
-  """1つのキャプチャファイルを読み、1フレーム1行の表（DataFrame）にして返す
-
-  動作:
-    1. パケットを1つずつ読み（PcapReader）、802.11 フレームだけを残す
-    2. フレームごとに、RadioTap（電波情報）と 802.11 ヘッダの値、宛先の種類、プロトコル、
-       送信時間（calc_airtime）を1行の辞書にする
-    3. 表にしてから、次の順に列を足す（後の処理は、前の処理で足した列を使う）
-         infer_tx（tx、tx_inferred）→ device → mark_retx（retx、retry_or_retx）
-         → group_ampdu（ampdu_id、ampdu_pos、airtime_ampdu）→ estimate_response（airtime_resp_est）
-         → assign_channel（mon_ch、bss、bss_ch、ch_match）
-         → estimate_capture（capture_rate、capture_rate_tx、capture_src、airtime_corr、airtime_corr_tx）
-         → group_exchange（xchg_id）
-  引数:
-    path: キャプチャファイルのパス（Path）
-    devices: 機器対応表（load_devices の戻り値。None なら device はすべて unknown）
-    resp_gap: 「直後に続いた」とみなす受信時刻の差の上限（秒）。follows_closely を参照
-  戻り値:
-    時刻順に並んだフレームの表。802.11 フレームが無ければ空の表
-  """
   rows = []
 
   with PcapReader(str(path)) as reader:
@@ -512,13 +491,6 @@ def analyze_file(path, devices, resp_gap=DEFAULT_RESP_GAP):
 # ============================================================
 
 def channel_of(freq):
-  """周波数（MHz）をチャネル番号に直す
-
-  動作:
-    2484MHz は ch14、2412〜2483MHz は (周波数 − 2407) ÷ 5、5000MHz 以上は (周波数 − 5000) ÷ 5。
-  戻り値:
-    チャネル番号。周波数が空欄か、上のどれにも当てはまらなければ None
-  """
   if freq is None or pd.isna(freq):
     return None
   freq = int(freq)
@@ -532,16 +504,10 @@ def channel_of(freq):
 
 
 def is_unicast_addr(a):
-  """ユニキャストの MAC アドレスなら True を返す（空欄・NaN やグループアドレスは False）"""
   return isinstance(a, str) and classify_cast(a) == "unicast"
 
 
 def mode_map(keys, values):
-  """keys の値ごとに、いちばん多く組になっている values の値を返す辞書を作る
-
-  例: keys = [A, A, A, B]、values = [1, 1, 2, 3] → {A: 1, B: 3}
-  どちらかが空欄の組は数えない。assign_channel で「BSSID → チャネル」「アドレス → BSSID」を作るのに使う。
-  """
   t = pd.DataFrame({"k": keys, "v": values}).dropna()
   if t.empty:
     return {}
@@ -551,28 +517,6 @@ def mode_map(keys, values):
 
 
 def assign_channel(df):
-  """フレームの BSS のチャネルを決め、モニターのチャネルと同じかどうかの列を足す
-
-  意味:
-    2.4GHz帯ではチャネルが重なるので、モニターは隣のチャネルの電波も受信する
-    （この研究では、ch4 のモニターが ch1 の AP の Beacon を記録していた）。
-    そのような「別チャネルから混ざったフレーム」を見分けて、占有率とは分けて記録する。
-  動作:
-    各行の BSS のチャネルを、上から順に、決まったものを使って決める。
-      1. その行の DS Parameter Set のチャネル（ds_ch。Beacon、Probe Request/Response など）
-      2. その行の BSS（bssid）の Beacon・Probe Response に書かれたチャネル（ファイル内の最頻値）
-      3. BSSID の無い行（ACK、CTS など）は、送信元（tx）、無ければ受信者（dst）が属する BSS のチャネル。
-         アドレスが属する BSS は、BSSID のある行に出てきた送信元・受信者から決める（最頻値）
-    決めたチャネルを、モニターのチャネル（freq から）と比べる。
-  引数:
-    df: フレームの表（infer_tx の後。tx 列を使う）
-  戻り値:
-    次の列を足した表
-      mon_ch:   モニターのチャネル
-      bss:      行の BSS（bssid、無ければアドレスから引いたもの）
-      bss_ch:   行の BSS のチャネル。分からなければ空欄
-      ch_match: same（bss_ch = mon_ch）/ other（違う。別チャネルから混ざった）/ unknown（bss_ch が分からない）
-  """
   mon = df["freq"].map(channel_of).astype(float)
   # BSSID → チャネル（Beacon と Probe Response の送信元 = BSSID）
   adv = (df["type"] == 0) & df["subtype"].isin([SUBTYPE_BEACON, SUBTYPE_PROBE_RESP])
@@ -605,19 +549,6 @@ def assign_channel(df):
 # ============================================================
 
 def flow_capture(seq):
-  """1つのシーケンス番号の流れから、記録できた番号の数と、送られたはずの番号の数を返す
-
-  動作:
-    1. 番号を通し番号に直す（unwrap_seq）
-    2. 隣との差が CAPTURE_MAX_STEP を超える所で区間に分ける
-       （再接続で番号が戻った所や、長く途切れた所を、取りこぼしと数えないため）
-    3. 区間ごとに、送られたはずの数 = 最大 − 最小 + 1、記録できた数 = 異なる番号の数、を出して足す
-    同じ番号の再送は1件と数えるので、「番号（MSDU）単位」の取得率のもとになる。
-  引数:
-    seq: 1つの流れのシーケンス番号（時刻順）
-  戻り値:
-    (記録できた番号の数, 送られたはずの番号の数)
-  """
   u = unwrap_seq(seq.astype(float).reset_index(drop=True))
   seg = (u.diff().abs() > CAPTURE_MAX_STEP).cumsum()
   g = u.groupby(seg)
@@ -625,27 +556,6 @@ def flow_capture(seq):
 
 
 def transmission_capture(captured, expected, transmissions):
-  """1回の送信ごとの取得率 p を、番号（MSDU）単位の記録から見積もる
-
-  意味:
-    番号単位の取得率（captured / expected）は、同じ番号の送信を1回でも記録できれば「取れた」と数えるので、
-    再送が多い流れでは、記録されなかった送信が隠れて取得率が高め（補正が小さめ）に出る。
-    記録された再送の数も使って、1回の送信ごとの取得率を見積もる。
-  動作:
-    番号ごとに同じ回数 k ずつ送られ、1回ごとに独立に確率 p で記録されるとみなすと、
-      記録できた番号の割合 r = captured / expected = 1 − (1 − p)^k
-      番号あたりの記録された行の数 c = transmissions / expected = k × p
-    なので、k = c / p を入れた 1 − (1 − p)^(c / p) = r を、p について二分法で解く（解は 0 < p ≤ r）。
-    再送が記録されていない（c ≤ r）か、r が 1 なら p = r。
-    解が無い（再送が一部の番号に偏っていて、このモデルに合わない）時も r を返す。
-    実際には再送の回数がばらつき、同じ番号の送信どうしの取りこぼしも連動するので、p は小さめ（補正は大きめ）に出る。
-  引数:
-    captured: 記録できた番号の数
-    expected: 送られたはずの番号の数
-    transmissions: 記録された行の数（再送を含む）
-  戻り値:
-    p（0〜1）。expected が 0 以下なら NaN
-  """
   if expected <= 0:
     return float("nan")
   r = captured / expected      # 記録できた番号の割合
@@ -666,39 +576,6 @@ def transmission_capture(captured, expected, transmissions):
 
 
 def estimate_capture(df):
-  """モニターの取りこぼしを補正したエアタイム（airtime_corr、airtime_corr_tx）を計算する
-
-  意味:
-    モニターは、自分のチャネルのフレームでも一部を取りこぼす（この研究の ch1 では、AP の Beacon の 5〜15%）。
-    取りこぼしたフレームは記録された同じ流れのフレームと同じとみなし、記録されたエアタイムを取得率で割り戻す。
-  動作:
-    ch_match が same の行について、取得率（capture_rate）と、その決め方（capture_src）を次の順に決める。
-      flow:   QoS のユニキャストデータ（Null を除く）は、送信元・受信者・TID ごとのシーケンス番号の流れから
-              （flow_capture）。Beacon は、送信元ごとのシーケンス番号の流れから。
-              送られたはずの番号の数が CAPTURE_MIN_EXPECTED 未満の流れは、ぶれるので使わない
-      beacon: 残りの管理フレーム・データフレーム（Probe、Auth、非 QoS のデータ、Null、使えなかった QoS の流れ）は、
-              その行の BSS の Beacon の取得率で代える。これらは番号を Beacon などと共有していたり、
-              ほかのチャネルで送った Probe Request で番号が進んだりして、番号の飛びがそのまま取りこぼしにならないため
-      low:    上で決めた取得率が CAPTURE_MIN_RATE 未満。補正しない（capture_rate 列には値を残す）。
-              受信できる限界に近い遠くの送信元で、取りこぼしたフレームが記録されたものと同じとはみなせないため
-      none:   補正しない。制御フレーム（記録されなかった応答は airtime_resp_est で別に見積もる）、
-              ch_match が same でない行、取得率を決められなかった行
-    flow の流れでは、1回の送信ごとの取得率（capture_rate_tx。transmission_capture）も出す。
-    ほかの行は capture_rate_tx = capture_rate。
-    airtime_corr    = airtime_ampdu ÷ capture_rate     （low・none は割らない）。番号単位なので補正は小さめ
-    airtime_corr_tx = airtime_ampdu ÷ capture_rate_tx  （同上）。再送の仮定のため補正は大きめ
-    本当の値は airtime_corr と airtime_corr_tx の間にあるとみなす。
-  前提と限界:
-    - 取りこぼしたフレームの長さ・速度は、記録されたフレームと同じとみなす
-    - 流れごとに取得率は1つ（時間による変化は見ない）
-    - 流れのフレームを全部取りこぼした場合や、CAPTURE_MAX_STEP を超えるバースト欠損は補正できない
-    - Retry ビットから元の送信の取りこぼしを数える方法は使わない。RTS に CTS が返らないと、データは電波に
-      出ないまま次の送信に Retry ビットが立つので、Retry=1 だけが記録されても取りこぼしとは限らないため
-  引数:
-    df: フレームの表（時刻順で、group_ampdu と assign_channel の後であること）
-  戻り値:
-    capture_rate、capture_rate_tx、capture_src、airtime_corr、airtime_corr_tx の列を足した表
-  """
   same = df["ch_match"] == "same"
   has_seq = same & df["seq"].notna() & df["src"].notna()
   is_beacon = (df["type"] == 0) & (df["subtype"] == SUBTYPE_BEACON)
@@ -710,11 +587,6 @@ def estimate_capture(df):
   label = pd.Series("none", index=df.index)          # capture_src（取得率の決め方）
 
   def apply_flows(mask, keys):
-    """mask の行を keys ごとの流れに分け、番号から取得率を決めた流れの行に rate、rate_tx、label を書き込む
-
-    送られたはずの番号の数が CAPTURE_MIN_EXPECTED 未満の流れは書き込まない。
-    戻り値: {流れのキー: 番号単位の取得率}（Beacon の取得率を、ほかの行の代わりに使うため）
-    """
     out = {}
     for key, g in df[mask].groupby(keys, sort=False):
       captured, expected = flow_capture(g["seq"])
@@ -750,31 +622,10 @@ def estimate_capture(df):
 # ============================================================
 
 def sifs_us(freq):
-  """SIFS（応答の前の待ち時間、マイクロ秒）を返す。5GHz帯は 16、それ以外（2.4GHz帯、分からない時）は 10"""
   return SIFS_5GHZ_US if freq is not None and pd.notna(freq) and freq >= FREQ_5GHZ_START else SIFS_24GHZ_US
 
 
 def group_exchange(df, max_gap=DEFAULT_RESP_GAP):
-  """フレーム交換（1回の送信と、その応答の組）ごとに番号を付け、xchg_id 列を足す
-
-  意味:
-    RTS → CTS → A-MPDU → Block Ack のように、1回の送信に必要な一続きのフレームを1組として扱い、
-    組ごとのエアタイム（exchange_table）を出せるようにする。
-  動作:
-    時刻順に見て、次のどれかに当てはまる行は、1つ前の行と同じフレーム交換に入れる。
-      - 同じ A-MPDU の続き（ampdu_id が同じ）。group_ampdu が TSFT で確かめているので、時刻の差は見ない
-      - 1つ前の行の直後に続いた（follows_closely）上で、次のどれか
-        - 1つ前のフレームへの応答と推定した ACK・CTS（infer_tx で tx_inferred が True）
-        - 1つ前のフレームへの Block Ack（送信元・宛先が1つ前の逆）
-        - CTS（RTS への応答か CTS-to-self）の後の、CTS の宛先が送るデータ・管理フレーム
-    当てはまらない行から、新しいフレーム交換が始まる（番号を1つ進める）。
-    例: RTS-CTS-AMPDU、QoSData-ACK。ブロードキャスト（応答なし）は1行で1組。
-  引数:
-    df: フレームの表（時刻順で、infer_tx と group_ampdu の後であること）
-    max_gap: 受信時刻の差の上限（秒）。follows_closely に渡す
-  戻り値:
-    xchg_id 列（ファイル内で1から）を足した表
-  """
   n = len(df)
   if n == 0:
     df["xchg_id"] = pd.Series(dtype="Int64")
@@ -811,31 +662,6 @@ def group_exchange(df, max_gap=DEFAULT_RESP_GAP):
 
 
 def exchange_table(df):
-  """フレーム交換ごとのエアタイムの表を作る（1行 = 1つのフレーム交換）
-
-  動作:
-    xchg_id（group_exchange）ごとにまとめる。交換の性質（送信元、種類、宛先の種類、速度など）は
-    「主なフレーム」= 最初の管理・データフレーム（無い交換は最初のフレーム）から取る。
-    RTS を取りこぼした CTS-AMPDU などでも、データを送った機器が送信元になる。
-  引数:
-    df: analyze_file の戻り値（xchg_id、airtime_ampdu、airtime_resp_est、capture_rate などの列があること）
-  戻り値:
-    次の列の表。df が空なら空の表
-      file, xchg_id, time（最初のフレームの時刻）
-      tx, device:    主なフレームの送信元（tx）と機器名
-      kind:          主なフレームの種類（FRAME_KIND の名前。無い組み合わせは "type/subtype"）
-      pattern:       フレームの並び（例: RTS-CTS-AMPDU、QoSData-ACK、Beacon）。A-MPDU は AMPDU で1つ
-      cast, rx_cast, proto, rate, mcs, ch_match: 主なフレームの値
-      retry_or_retx: 交換の中に再送のフレームがあれば True
-      frames:        行数。ppdus: 送信の回数（A-MPDU は1回）
-      airtime_us:    記録されたフレームのエアタイム（airtime_ampdu）の合計
-      resp_est_us:   記録されていない応答（ACK、Block Ack）の推定（airtime_resp_est の合計。上限値）
-      sifs_us:       送信の間の SIFS の合計（推定した応答の前の SIFS も含む）
-      total_us:      airtime_us + resp_est_us + sifs_us（DIFS・バックオフは含まない）
-      capture_rate, weight: 主なフレームの取得率と、その逆数（空欄、または CAPTURE_MIN_RATE 未満なら 1）。
-                     取りこぼした交換も含めた合計は、total_us × weight の合計で見積もる（小さめの補正）
-      capture_rate_tx, weight_tx: 1回の送信ごとの取得率と、その逆数（大きめの補正。estimate_capture を参照）
-  """
   if df.empty:
     return pd.DataFrame()
   d = df.copy()
@@ -892,11 +718,6 @@ def exchange_table(df):
 
 
 def report_capture(df):
-  """取りこぼしの補正と、別チャネルから混ざったフレームの量を画面に表示する
-
-  表示: 同じチャネルのフレーム全体と自分の機器について「補正前の秒数 → 補正後の秒数（小さめ〜大きめ）」と
-    取得率の決め方ごとの件数。ch_match が other / unknown の件数と秒数。
-  """
   same = df["ch_match"] == "same"
   own = ~df["device"].isin(NOT_OWN_DEVICES)
   for label, sel in [("同じチャネルのフレーム", same), ("うち自分の機器", same & own)]:
@@ -916,14 +737,6 @@ def report_capture(df):
 
 
 def phy_rate(mcs, bw40, short_gi, rate):
-  """フレームの送信速度（Mbps）を返す
-
-  動作:
-    HT（mcs あり）は、1シンボルのビット数（ht_bits_per_symbol）÷ 1シンボルの時間（ショートGI 3.6µs、ロングGI 4µs）。
-    それ以外は rate 列の値。
-  戻り値:
-    速度（Mbps）。分からなければ NaN
-  """
   if pd.notna(mcs):
     bits = ht_bits_per_symbol(int(mcs), bool(bw40))
     if bits is None:
@@ -935,38 +748,12 @@ def phy_rate(mcs, bw40, short_gi, rate):
 
 
 def fallback_response_rate(data_rate):
-  """応答（ACK、Block Ack）のレートを記録から決められない時に使う、規格の必須レートを返す
-
-  動作:
-    応答を求めたフレームの速度が CCK（1/2/5.5/11）なら CCK の必須レート（MANDATORY_CCK）、
-    それ以外（OFDM、HT）なら OFDM の必須レート（MANDATORY_OFDM）から、data_rate 以下でいちばん速いものを選ぶ。
-    当てはまるものが無ければ、表のいちばん遅いレート。プリアンブルはロングとする（記録された応答はすべてロングだった）。
-  引数:
-    data_rate: 応答を求めたフレームの速度（Mbps）
-  戻り値:
-    (レート（Mbps）, ショートプリアンブルなら True)
-  """
   table = MANDATORY_CCK if data_rate in CCK_RATES else MANDATORY_OFDM
   usable = [r for r in table if r <= data_rate + 1e-9]
   return (usable[-1] if usable else table[0]), False
 
 
 def response_rate_map(df, rates):
-  """記録された応答から、応答した機器と速度の組み合わせごとの応答のレートを調べる
-
-  意味:
-    応答のレートの決め方は機器によって違う（39Mbps の HT に対して、AP は 36Mbps、Pi は 24Mbps で応えていた）ので、
-    記録されていない応答の推定（estimate_response）では、同じ機器が実際に使ったレートを使う。
-  動作:
-    1. 送信元を推定できた ACK と、RTS に応えた CTS（tx_inferred が True、念のため tx != dst）を集める
-    2. 応答を求めたフレームは、その直前の行とし、その速度（rates）を小数1桁に丸める
-    3. (応答した機器, 応答を求めたフレームの速度) ごとに、いちばん多いレートとプリアンブルを選ぶ
-  引数:
-    df: フレームの表（infer_tx の後）
-    rates: 各行の送信速度（phy_rate の値。df と同じ index）
-  戻り値:
-    {(応答した機器, 応答を求めたフレームの速度): (レート, ショートプリアンブルなら True)}
-  """
   resp = ((df["type"] == 1) & df["subtype"].isin([SUBTYPE_ACK, SUBTYPE_CTS])
           & df["tx_inferred"].eq(True) & (df["tx"] != df["dst"]) & df["rate"].notna())
   prev_rate = rates.shift()
@@ -979,29 +766,6 @@ def response_rate_map(df, rates):
 
 
 def estimate_response(df, max_gap=DEFAULT_RESP_GAP):
-  """記録されていない応答フレーム（Block Ack、ACK）のエアタイムを推定し、airtime_resp_est 列を足す
-
-  意味:
-    モニターは応答フレームを記録できないことが多い（この研究では Block Ack が0件、ACK も一部だけ）。
-    記録されなかった応答はどのエアタイムの列にも入らないので、応答を求めるフレームごとに1回分を推定する。
-    合計に足すかどうかは使う側で決める（exchange_table では足す）。
-  動作:
-    1. 対象: A-MPDU の最後のサブフレームの行（Block Ack 1回分、BA_LEN バイト）と、
-       まとめずに送ったユニキャストのデータフレーム（ACK 1回分、ACK_LEN バイト）
-    2. 直後に応答（推定済みの ACK か、送信元・宛先が逆の Block Ack）が記録されていれば 0
-       （その応答は記録された行のエアタイムに入っている。「直後」は follows_closely で判定）
-    3. それ以外は、応答のレートを (宛先, このフレームの速度) の組み合わせで response_rate_map から引き、
-       無ければ規格の必須レート（fallback_response_rate）を使って、応答1回分の送信時間を計算する
-    対象外の行は空欄。
-  前提と限界:
-    応答が必ず返ったとみなす（受信に失敗して応答が無かった送信も数えるので、上限値）。
-    SIFS は含まない。ユニキャストの管理フレーム（Action など）への ACK は対象外。
-  引数:
-    df: フレームの表（時刻順で、infer_tx と group_ampdu の後であること）
-    max_gap: 受信時刻の差の上限（秒）。follows_closely に渡す
-  戻り値:
-    airtime_resp_est 列（マイクロ秒）を足した表
-  """
   rates = pd.Series([phy_rate(m, b, g, r) for m, b, g, r in
                      zip(df["mcs"], df["bw40"], df["short_gi"], df["rate"])], index=df.index)
   rate_map = response_rate_map(df, rates)
@@ -1032,7 +796,6 @@ def estimate_response(df, max_gap=DEFAULT_RESP_GAP):
 
 
 def report_ampdu(df):
-  """A-MPDU と推定したまとまりの数と、まとまり単位にしたことによるエアタイム合計の変化を画面に表示する"""
   n = df["ampdu_id"].nunique()
   if n == 0:
     return
@@ -1044,11 +807,6 @@ def report_ampdu(df):
 
 
 def report_tx(df):
-  """ACK/CTS のうち、送信元を推定できた割合を画面に表示する
-
-  推定できない ACK/CTS は、応答の元のフレーム（データや RTS など）をモニターが取りこぼしたか、
-  CTS-to-self である可能性が高い。そのため、この割合はモニターの取りこぼしの目安にもなる。
-  """
   is_ack = (df["type"] == 1) & (df["subtype"] == SUBTYPE_ACK)
   is_cts = (df["type"] == 1) & (df["subtype"] == SUBTYPE_CTS)
   resp = is_ack | is_cts
@@ -1062,10 +820,6 @@ def report_tx(df):
 
 
 def report_missing(df):
-  """エアタイムを計算できなかったフレームの件数と、type・subtype・変調方式ごとの内訳を画面に表示する
-
-  これらは集計の合計から外れるので、多い時は計算方式（VHT など）の追加が必要になる。
-  """
   missing = df[df["airtime"].isna()]
   if missing.empty:
     return
@@ -1075,26 +829,6 @@ def report_missing(df):
 
 
 def summarize(df, key):
-  """1ファイル分のフレームの表を、key 列の値（切り口）ごとに集計する
-
-  動作:
-    key 列の値ごとに、フレーム数・エアタイムの合計・RSSI を出し、エアタイムを観測時間で割って占有率にする。
-      観測時間 = そのファイルの最初と最後のフレームの時刻差（秒）
-      占有率   = その分類のエアタイム合計 ÷ 観測時間
-    key が空欄の行も、空欄という1つの分類として残す（消えると占有率の合計が全体より小さくなるため）。
-    rssi が 0 の行は記録されていない（A-MPDU の2個目以降など）とみなして、RSSI の平均・中央値から除く。
-  引数:
-    df: 1ファイル分のフレームの表（analyze_file の戻り値）
-    key: 集計の切り口の列名（type、cast、device など）
-  戻り値:
-    次の列の表（1行 = 1つの分類）
-      file, duration_s（観測時間）, <key>, frames, missing（エアタイムを計算できなかった数）,
-      airtime_us, airtime_s, occupancy（airtime 列から）,
-      airtime_ampdu_us, occupancy_ampdu（A-MPDU をまとまり単位で計算した airtime_ampdu 列から）,
-      rssi_mean, rssi_median,
-      airtime_corr_us, occupancy_corr（取りこぼしを補正した airtime_corr 列から。小さめの補正）,
-      airtime_corr_tx_us, occupancy_corr_tx（airtime_corr_tx 列から。大きめの補正）
-  """
   duration = df["time"].max() - df["time"].min()
   df = df.assign(_rssi=df["rssi"].mask(df["rssi"] == RSSI_MISSING))
 
@@ -1126,21 +860,6 @@ def summarize(df, key):
 
 
 def beacon_capture(df):
-  """Beacon の送信元ごとに、モニターの取得率（記録できた割合）を2つの方法で推定する
-
-  動作:
-    方法1（シーケンス番号）: Beacon の番号は1ずつ増えるので、番号の飛びの分だけ取りこぼしたとみなす。
-      直前と同じ番号（再送や重複受信）は1件にまとめ、番号の一周（4096）は差を 4096 で割った余りで扱う。
-      取得率 = 記録できた番号の数 ÷（記録できた番号の数 + 取りこぼし件数）
-    方法2（送信間隔）: 最初と最後の Beacon の時刻差 ÷ Beacon 間隔 + 1 を、送られたはずの件数とする。
-      Beacon 間隔は、その送信元の Beacon に書かれた値（beacon_int_tu）の最頻値。
-    2つが大きく食い違う時は、番号の付け方が想定と違う（ドライバの仕様など）可能性がある。
-  引数:
-    df: 1ファイル分のフレームの表
-  戻り値:
-    1行 = 1つの送信元の表（列: file, src, device, beacon_int_tu, beacons, unique_seq, lost_by_seq,
-    rate_by_seq, expected_by_interval, rate_by_interval）
-  """
   beacons = df[(df["type"] == 0) & (df["subtype"] == 8) & df["seq"].notna()]
   rows = []
   for src, g in beacons.groupby("src"):
@@ -1181,7 +900,6 @@ def beacon_capture(df):
 # ============================================================
 
 def parse_args():
-  """コマンドラインの指定（入力フォルダ、出力先、機器対応表、集計の切り口など）を読んで返す"""
   parser = argparse.ArgumentParser()
   parser.add_argument("input_dir", help="キャプチャファイルが入っているフォルダ")
   parser.add_argument("-o", "--output", default="out", help="CSVの保存先フォルダ（既定: out）")
@@ -1195,17 +913,6 @@ def parse_args():
 
 
 def main():
-  """フォルダ内のキャプチャをすべて解析し、CSV を出力フォルダに保存する
-
-  動作:
-    1. 引数を読み、出力フォルダと機器対応表を準備する
-    2. 入力フォルダの .pcapng / .pcap を名前順に1つずつ解析し（analyze_file）、
-       1フレーム1行の表を <ファイル名>.csv に保存して、取りこぼしなどの情報を画面に表示する
-    3. ファイルごとに、切り口ごとの集計（summarize）、Beacon の取得率（beacon_capture）、
-       フレーム交換の表（exchange_table）を作る。合計の二重計上を避けるため、集計はファイルごとに行う
-    4. 全ファイル分をつないで、summary_<列名>.csv、beacon_capture.csv、exchanges.csv
-       （と、--no-all でなければ all.csv）に保存する
-  """
   args = parse_args()
   input_dir = Path(args.input_dir)
   output_dir = Path(args.output)
